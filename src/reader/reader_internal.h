@@ -184,6 +184,8 @@ struct carquet_column_reader {
      * batch is consumed. We accumulate them in a singly linked list that
      * is flushed on row-group reset and column-reader free. */
     struct carquet_retained_page* retained_pages;
+    /* Bytes held on retained_pages (a node counts for its size). */
+    size_t retained_total;
     /* Adopted page buffers released by carquet_column_release_pages(), for
      * the next pages to decompress into (warm memory, no new allocation). */
     struct carquet_retained_page* spare_pages;
@@ -380,7 +382,8 @@ carquet_status_t carquet_column_ensure_page_loaded(
 /**
  * Retain a copy of a page data buffer on the column reader's retention list.
  * Returns the pointer to the retained bytes (stable until the retention list
- * is flushed) on success, or NULL on out-of-memory.
+ * is flushed) on success, or NULL on out-of-memory or when the list would
+ * hold more than its cap (1 GiB).
  * BYTE_ARRAY PLAIN decoding uses this so that carquet_byte_array_t.data
  * pointers remain valid across page boundaries within a batch.
  */
@@ -391,8 +394,9 @@ uint8_t* carquet_column_retain_page(
 
 /**
  * Put a page buffer the reader owns on its retention list, without a copy.
- * The caller drops its own pointer to it. Returns false on out-of-memory (the
- * buffer is then still the caller's).
+ * The caller drops its own pointer to it. Returns false on out-of-memory or
+ * when the list would hold more than its cap (the buffer is then still the
+ * caller's).
  */
 bool carquet_column_adopt_page(
     carquet_column_reader_t* reader,
