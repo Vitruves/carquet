@@ -904,6 +904,9 @@ if(CARQUET_BUILD_TESTS)
     add_carquet_test(test_edge_compression tests/test_edge_compression.c)
     add_carquet_test(test_edge_malformed tests/test_edge_malformed.c)
     add_carquet_test(test_edge_boundaries tests/test_edge_boundaries.c)
+
+    # Retained page bytes are bounded per column reader
+    add_carquet_test(test_retained_pages tests/test_retained_pages.c)
     add_carquet_test(test_edge_io tests/test_edge_io.c)
     add_carquet_test(test_platform_io tests/test_platform_io.c)
 

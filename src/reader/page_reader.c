@@ -589,13 +589,18 @@ void carquet_column_clear_retained_pages(carquet_column_reader_t* reader) {
         p = next;
     }
     reader->retained_pages = NULL;
+    reader->retained_total = 0;
 }
+
+/* Cap on retained page bytes between flushes. */
+#define CARQUET_MAX_RETAINED_BYTES (1024ULL * 1024 * 1024)
 
 uint8_t* carquet_column_retain_page(
     carquet_column_reader_t* reader,
     const uint8_t* src,
     size_t size) {
     if (size > SIZE_MAX - sizeof(carquet_retained_page_t)) return NULL;
+    if (size > CARQUET_MAX_RETAINED_BYTES - reader->retained_total) return NULL;
     carquet_retained_page_t* node =
         (carquet_retained_page_t*)carquet_mem_malloc(sizeof(carquet_retained_page_t) + size);
     if (!node) return NULL;
@@ -605,6 +610,7 @@ uint8_t* carquet_column_retain_page(
         memcpy(node->data, src, size);
     }
     reader->retained_pages = node;
+    reader->retained_total += size;
     return node->data;
 }
 
