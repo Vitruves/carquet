@@ -207,12 +207,16 @@
   "2026-11-27": {
    "count": 678,
    "uniques": 29
+  },
+  "2026-11-28": {
+   "count": 328,
+   "uniques": 22
   }
  },
  "since": "2026-10-07",
- "total_clones": 38824,
- "total_unique_cloners_daily_sum": 3230,
- "updated": "2026-11-28T11:46:31Z",
+ "total_clones": 39152,
+ "total_unique_cloners_daily_sum": 3252,
+ "updated": "2026-11-29T11:57:10Z",
  "views": {
   "2026-10-07": {
    "count": 41,
@@ -421,6 +425,10 @@
   "2026-11-27": {
    "count": 61,
    "uniques": 6
+  },
+  "2026-11-28": {
+   "count": 4,
+   "uniques": 4
   }
  }
 }
