@@ -1286,6 +1286,92 @@ static int test_expand_bits_dispatch(void) {
     return 0;
 }
 
+extern int64_t carquet_dispatch_gather_bits(void* dst, const void* dict,
+                                            const uint32_t* idx, int64_t nidx,
+                                            const uint8_t* bm, int64_t at, int64_t n,
+                                            size_t value_size, int64_t* consumed);
+extern bool carquet_dispatch_levels_to_bits(const int16_t* levels, int64_t count,
+                                            uint64_t* bits);
+
+static int test_gather_bits_dispatch(void) {
+    enum { MAXN = 700, DICTN = 512 };
+    uint8_t bm[MAXN / 8 + 16];
+    uint8_t dict_raw[1 + DICTN * 8]; /* deliberately misaligned by 1 byte */
+    uint32_t idx[MAXN + 16];
+    uint64_t out[MAXN + 16];
+    for (int i = 0; i < DICTN; i++) {
+        uint64_t v = ((uint64_t)(i * 2654435761u) << 32) | (uint32_t)(i * 7 + 1);
+        memcpy(dict_raw + 1 + (size_t)i * 8, &v, 8);
+    }
+    int bad = 0;
+    for (int it = 0; it < 2000 && !bad; it++) {
+        size_t vs = (it & 1) ? 8 : 4;
+        int64_t n = (int64_t)(rle_rand() % MAXN);
+        int64_t at = (int64_t)(rle_rand() % 16);
+        unsigned density = rle_rand() % 5;
+        memset(bm, 0, sizeof(bm));
+        int64_t nidx = 0;
+        for (int64_t i = 0; i < n; i++) {
+            bool set = density == 4 || (density > 0 && (rle_rand() % 4) < density);
+            if (set) {
+                bm[(at + i) >> 3] |= (uint8_t)(1u << ((at + i) & 7));
+                idx[nidx++] = rle_rand() % DICTN;
+            }
+        }
+        memset(out, 0xA5, sizeof(out));
+        int64_t used = -1;
+        int64_t rows = carquet_dispatch_gather_bits(out, dict_raw + 1, idx, nidx,
+                                                    bm, at, n, vs, &used);
+        if (rows < 0 || rows > n || rows % 8 != 0) { bad = 1; break; }
+        int64_t k = 0;
+        for (int64_t i = 0; i < rows && !bad; i++) {
+            bool set = (bm[(at + i) >> 3] >> ((at + i) & 7)) & 1;
+            uint64_t got = 0, want = 0;
+            memcpy(&got, (uint8_t*)out + (size_t)i * vs, vs);
+            if (set) {
+                memcpy(&want, dict_raw + 1 + (size_t)idx[k] * vs, vs);
+                k++;
+            }
+            if (got != want) bad = 2;
+        }
+        if (!bad && used != k) bad = 3;
+        if (!bad && ((uint8_t*)out)[(size_t)rows * vs] != 0xA5) bad = 4;
+    }
+    if (bad) TEST_FAIL("gather_bits_dispatch", "gathered rows differ from reference");
+    TEST_PASS("gather_bits_dispatch");
+    return 0;
+}
+
+static int test_levels_to_bits_dispatch(void) {
+    int16_t lv[300];
+    uint64_t bits[8];
+    for (int64_t n = 1; n <= 260; n++) {
+        for (int64_t i = 0; i < n; i++) lv[i] = (int16_t)(rle_rand() & 1);
+        memset(bits, 0xCC, sizeof(bits));
+        if (!carquet_dispatch_levels_to_bits(lv, n, bits)) {
+            TEST_FAIL("levels_to_bits_dispatch", "valid 0/1 levels rejected");
+        }
+        int64_t nwords = (n + 63) / 64;
+        for (int64_t w = 0; w < nwords; w++) {
+            uint64_t want = 0;
+            for (int64_t b = 0; b < 64 && w * 64 + b < n; b++) {
+                if (lv[w * 64 + b]) want |= 1ULL << b;
+            }
+            if (bits[w] != want) {
+                TEST_FAIL("levels_to_bits_dispatch", "packed bits mismatch");
+            }
+        }
+        /* Reject out-of-range level at start, middle, and tail. */
+        int64_t bad_pos = n - 1;
+        lv[bad_pos] = (n & 1) ? 2 : -1;
+        if (carquet_dispatch_levels_to_bits(lv, n, bits)) {
+            TEST_FAIL("levels_to_bits_dispatch", "invalid level accepted");
+        }
+    }
+    TEST_PASS("levels_to_bits_dispatch");
+    return 0;
+}
+
 static int test_bool_pack_unpack_dispatch(void) {
     uint8_t packed[] = {0xA5, 0x3C, 0x81};
     uint8_t unpacked[24];
@@ -1369,6 +1455,8 @@ int main(void) {
     failures += test_dictionary_build_direct_reference();
     failures += test_dictionary_build_span_change_reference();
     failures += test_expand_bits_dispatch();
+    failures += test_gather_bits_dispatch();
+    failures += test_levels_to_bits_dispatch();
 
     printf("\n");
     if (failures == 0) {

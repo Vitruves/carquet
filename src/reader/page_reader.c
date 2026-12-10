@@ -2681,14 +2681,15 @@ static carquet_status_t load_dictionary_page_mmap_at(
     const uint8_t* page_data;
     size_t page_size;
     uint8_t* decompressed = NULL;
+    size_t dict_cap = 0;
 
     if (col_meta->codec == CARQUET_COMPRESSION_UNCOMPRESSED) {
         /* Zero-copy: point directly to mmap data */
         page_data = compressed;
         page_size = page_header.compressed_page_size;
     } else {
-        /* Must decompress */
-        decompressed = carquet_mem_malloc(page_header.uncompressed_page_size);
+        /* Must decompress (use block pool to avoid repeated mmap/munmap page faults) */
+        decompressed = carquet_mem_pool_alloc(page_header.uncompressed_page_size, &dict_cap);
         if (!decompressed) {
             CARQUET_SET_ERROR(error, CARQUET_ERROR_OUT_OF_MEMORY, "Failed to allocate decompress buffer");
             return CARQUET_ERROR_OUT_OF_MEMORY;
@@ -2701,7 +2702,7 @@ static carquet_status_t load_dictionary_page_mmap_at(
             diag, sizeof(diag));
 
         if (status != CARQUET_OK) {
-            carquet_mem_free(decompressed);
+            carquet_mem_pool_give(decompressed, dict_cap);
             CARQUET_SET_ERROR(error, status,
                 "Failed to decompress dictionary page at file offset %lld%s%s "
                 "(codec=%d, compressed=%d, uncompressed=%d)",
@@ -2724,6 +2725,7 @@ static carquet_status_t load_dictionary_page_mmap_at(
         error);
 
     if (status == CARQUET_OK) {
+        reader->dictionary_capacity = dict_cap;
         int64_t dict_end;
         if (!checked_add_i64(dict_offset, (int64_t)header_size, &dict_end) ||
             !checked_add_i64(dict_end, (int64_t)page_header.compressed_page_size,
@@ -2736,7 +2738,7 @@ static carquet_status_t load_dictionary_page_mmap_at(
     }
 
     if (col_meta->codec != CARQUET_COMPRESSION_UNCOMPRESSED && status != CARQUET_OK) {
-        carquet_mem_free(decompressed);
+        carquet_mem_pool_give(decompressed, dict_cap);
     }
     return status;
 }
@@ -2872,12 +2874,14 @@ static carquet_status_t load_dictionary_page_fread_at(
     /* Decompress if needed */
     uint8_t* page_data;
     size_t page_size;
+    size_t dict_cap = 0;
 
     if (col_meta->codec == CARQUET_COMPRESSION_UNCOMPRESSED) {
         page_data = compressed;
         page_size = page_header.compressed_page_size;
+        dict_cap = page_header.compressed_page_size;
     } else {
-        page_data = carquet_mem_malloc(page_header.uncompressed_page_size);
+        page_data = carquet_mem_pool_alloc(page_header.uncompressed_page_size, &dict_cap);
         if (!page_data) {
             carquet_mem_free(compressed);
             CARQUET_SET_ERROR(error, CARQUET_ERROR_OUT_OF_MEMORY, "Failed to allocate decompress buffer");
@@ -2892,7 +2896,7 @@ static carquet_status_t load_dictionary_page_fread_at(
         carquet_mem_free(compressed);
 
         if (status != CARQUET_OK) {
-            carquet_mem_free(page_data);
+            carquet_mem_pool_give(page_data, dict_cap);
             CARQUET_SET_ERROR(error, status,
                 "Failed to decompress dictionary page at file offset %lld%s%s "
                 "(codec=%d, compressed=%d, uncompressed=%d)",
@@ -2911,6 +2915,7 @@ static carquet_status_t load_dictionary_page_fread_at(
         CARQUET_DATA_OWNED, error);
 
     if (status == CARQUET_OK) {
+        reader->dictionary_capacity = dict_cap;
         int64_t dict_end;
         if (!checked_add_i64(dict_offset,
                              (int64_t)header_size, &dict_end) ||
@@ -2925,7 +2930,7 @@ static carquet_status_t load_dictionary_page_fread_at(
 
     if (status != CARQUET_OK) {
         if (page_data != compressed) {
-            carquet_mem_free(page_data);
+            carquet_mem_pool_give(page_data, dict_cap);
         } else {
             carquet_mem_free(compressed);
         }
@@ -3210,7 +3215,7 @@ static carquet_status_t load_next_page_mmap(
      * (levels require RLE decoding which modifies data layout) */
     bool has_levels = (reader->max_def_level > 0 || reader->max_rep_level > 0);
 
-    if (zero_copy_eligible && !has_levels) {
+    if (zero_copy_eligible && !has_levels && !reader->preserve_dictionary) {
         /* ====== ZERO-COPY PATH ====== */
 
         /* Validate that the page payload actually holds num_values fixed-width
@@ -3763,6 +3768,12 @@ carquet_status_t carquet_column_reader_seek_to_data_page(
         if (num_values < 0) num_values = 0;
         accumulated_values += num_values;
 
+        if (hdr.compressed_page_size < 0 || hdr.uncompressed_page_size < 0 ||
+            (uint64_t)hdr_size > (uint64_t)(INT64_MAX - hdr.compressed_page_size)) {
+            CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_PAGE,
+                "Invalid page size during seek walk");
+            return CARQUET_ERROR_INVALID_PAGE;
+        }
         int64_t advance = (int64_t)hdr_size + (int64_t)hdr.compressed_page_size;
         if (advance <= 0) {
             CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_PAGE,
@@ -3831,21 +3842,20 @@ carquet_status_t carquet_read_next_page(
         if (status != CARQUET_OK) return status;
     }
 
-    if (max_values == 0) {
+    if (max_values <= 0) {
         *values_read = 0;
         return CARQUET_OK;
     }
 
-    /* Calculate how many values to return from the current page */
+    /* Calculate how many values to return from the current page without
+     * truncating int64_t max_values to int32_t. */
     int32_t available = reader->page_num_values - reader->page_values_read;
-    int32_t to_copy = (int32_t)max_values;
-    if (to_copy > available) {
-        to_copy = available;
-    }
-    if (to_copy <= 0) {
+    if (available <= 0) {
         *values_read = 0;
         return CARQUET_OK;
     }
+    int32_t to_copy = (max_values < (int64_t)available)
+        ? (int32_t)max_values : available;
 
     size_t offset = (size_t)reader->page_values_read * value_size;
     int32_t values_to_copy = to_copy;
@@ -4014,6 +4024,10 @@ int64_t carquet_column_skip(
             : hdr.data_page_header.num_values;
         if (page_vals < 0) page_vals = 0;
 
+        if (hdr.compressed_page_size < 0 || hdr.uncompressed_page_size < 0 ||
+            (uint64_t)hdr_size > (uint64_t)(INT64_MAX - hdr.compressed_page_size)) {
+            break;
+        }
         int64_t advance = (int64_t)hdr_size + (int64_t)hdr.compressed_page_size;
         if (advance <= 0) {
             break;  /* Defensive: never spin on a degenerate header. */

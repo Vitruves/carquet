@@ -86,7 +86,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="res/img/bench_10m_linux_dark.png">
     <source media="(prefers-color-scheme: light)" srcset="res/img/bench_10m_linux_light.png">
-    <img src="res/img/bench_10m_linux_light.png" alt="Write and read time for 10 million rows on Linux (Intel Xeon D-1531): carquet vs Arrow C++, PyArrow, fastparquet, polars and DuckDB, per codec" width="900">
+    <img src="res/img/bench_10m_linux_light.png" alt="Write and read time for 10 million rows on Linux (AMD EPYC 8124P): carquet vs Arrow C++, PyArrow, fastparquet, polars and DuckDB, per codec" width="900">
   </picture>
 </p>
 
@@ -96,19 +96,19 @@ Speed-up of carquet over Arrow C++ at 10M rows (higher = carquet faster):
 
 <div align="center">
 
-| | ARM · Apple M3 | | x86 · Windows (Haswell, MSVC) | | x86 · Linux (Xeon D-1531) | |
+| | ARM · Apple M3 | | x86 · Windows (Haswell, MSVC) | | x86 · Linux (EPYC 8124P) | |
 |---|---:|---:|---:|---:|---:|---:|
 | **Codec** | **Write** | **Read** | **Write** | **Read** | **Write** | **Read** |
-| snappy | **7.24x** | **2.68x** | **3.39x** | **1.17x** | **5.82x** | **2.65x** |
-| zstd | **10.6x** | **3.14x** | **3.83x** | **1.13x** | **9.93x** | **2.18x** |
-| lz4 | **6.01x** | **1.88x** | **2.96x** | **1.05x** | **5.66x** | **1.30x** |
-| none | **2.32x** | **55.9x**\* | **2.10x** | **62.0x**\* | **3.55x** | **36.3x**\* |
+| snappy | **7.24x** | **2.68x** | **3.39x** | **1.17x** | **8.70x** | **3.68x** |
+| zstd | **10.6x** | **3.14x** | **3.83x** | **1.13x** | **13.7x** | **2.80x** |
+| lz4 | **6.01x** | **1.88x** | **2.96x** | **1.05x** | **8.91x** | **1.91x** |
+| none | **2.32x** | **55.9x**\* | **2.10x** | **62.0x**\* | **5.16x** | **20.3x**\* |
 
 </div>
 
-<sub>\* mmap zero-copy path. Apple M3: carquet 0.9.0 vs Arrow C++ 26.0.1 (2026-11-22). Linux: the same carquet vs Arrow C++ 23.0.1 (2026-11-22, files on tmpfs). Windows: carquet 0.7.3 vs Arrow C++ 24.0.0 (2026-11-02), not re-measured since. With a codec carquet dictionary-encodes the two integer columns on its own, which Arrow C++ is asked not to do here (see the methodology).</sub>
+<sub>\* mmap zero-copy path. Apple M3: carquet 0.9.0 vs Arrow C++ 26.0.1 (2026-11-22). Linux: carquet 0.9.1 vs Arrow C++ 26.0.1 (2026-12-10, files on tmpfs). Windows: carquet 0.7.3 vs Arrow C++ 24.0.0 (2026-11-02), not re-measured since. With a codec carquet dictionary-encodes the two integer columns on its own, which Arrow C++ is asked not to do here (see the methodology).</sub>
 
-Compressed reads decode every value, and on Linux and macOS both libraries link the same system lz4 / zstd, so codec speed is identical. The fairest comparison is the **same-file cross-read** (both libraries read the exact same file): carquet is **1.5–2.1x faster** than Arrow C++ on M3 (2.0–3.8x faster than polars), 1.7–2.7x on Linux (1.7–3.9x faster than polars) and 1.04–1.30x on the Windows VM, whose cold reads are bound by the virtual disk.
+Compressed reads decode every value, and on Linux and macOS both libraries link the same system lz4 / zstd, so codec speed is identical. The fairest comparison is the **same-file cross-read** (both libraries read the exact same file): carquet is **1.5–2.1x faster** than Arrow C++ on M3 (2.0–3.8x faster than polars), 1.6–3.2x on Linux (1.1–4.5x faster than polars) and 1.04–1.30x on the Windows VM, whose cold reads are bound by the virtual disk.
 
 <details>
 <summary><b>Benchmark methodology</b></summary>
@@ -128,11 +128,11 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 </details>
 
 <details>
-<summary><b>Full x86 results</b> (Intel Xeon D-1531, Linux)</summary>
+<summary><b>Full x86 results</b> (AMD EPYC 8124P, Linux)</summary>
 
 <br/>
 
-*Carquet 0.9.0, Xeon D-1531 (6 cores / 12 threads @ 2.2GHz, AVX2), 32GB RAM, Ubuntu 24.04, GCC 13.3, Arrow C++ 23.0.1, PyArrow 23.0.0, fastparquet 2026.5.0, polars 2.1.0, DuckDB 1.5.0, ZSTD level 1, files on tmpfs, measured on 2026-11-22.*
+*Carquet 0.9.1, AMD EPYC 8124P (16 cores / 32 threads @ 3.0GHz, Zen 4c, AVX-512), 128GB RAM, Ubuntu 26.04, GCC 15.2, Arrow C++ 26.0.1, PyArrow 26.0.1, fastparquet 2026.11.0, polars 2.2.0, DuckDB 2.0.1, ZSTD level 1, files on tmpfs, measured on 2026-12-10.*
 
 ##### 10M rows vs Arrow C++
 
@@ -140,10 +140,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | Arrow C++ Write | W ratio | Carquet Read | Arrow C++ Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **76.7ms** | 272ms | **3.55x** | **1.41ms** | 51.1ms | **36.3x**\* | 190.7MB |
-| snappy | **90.5ms** | 527ms | **5.82x** | **35.7ms** | 94.4ms | **2.65x** | 94.9MB |
-| zstd | **90.8ms** | 901ms | **9.93x** | **36.0ms** | 78.6ms | **2.18x** | 91.2MB |
-| lz4 | **90.9ms** | 515ms | **5.66x** | **37.4ms** | 48.6ms | **1.30x** | 94.9MB |
+| none | **47.2ms** | 244ms | **5.16x** | **1.57ms** | 31.8ms | **20.3x**\* | 190.7MB |
+| snappy | **45.3ms** | 394ms | **8.70x** | **14.2ms** | 52.3ms | **3.68x** | 94.9MB |
+| zstd | **45.2ms** | 619ms | **13.7x** | **15.1ms** | 42.4ms | **2.80x** | 91.2MB |
+| lz4 | **43.3ms** | 386ms | **8.91x** | **16.8ms** | 32.0ms | **1.91x** | 95.0MB |
 
 </div>
 
@@ -155,10 +155,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | Arrow C++ Write | W ratio | Carquet Read | Arrow C++ Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **8.18ms** | 27.7ms | **3.39x** | **0.19ms** | 6.10ms | **32.1x**\* | 19.1MB |
-| snappy | **10.8ms** | 54.9ms | **5.10x** | **4.36ms** | 11.2ms | **2.56x** | 10.6MB |
-| zstd | **13.6ms** | 91.3ms | **6.71x** | **4.70ms** | 9.13ms | **1.94x** | 9.74MB |
-| lz4 | **11.1ms** | 53.5ms | **4.83x** | **4.27ms** | 5.79ms | **1.36x** | 10.6MB |
+| none | **9.27ms** | 24.1ms | **2.60x** | **0.22ms** | 3.25ms | **14.8x**\* | 19.1MB |
+| snappy | **9.07ms** | 39.8ms | **4.39x** | **2.70ms** | 5.30ms | **1.96x** | 10.6MB |
+| zstd | **10.2ms** | 61.8ms | **6.06x** | **2.93ms** | 4.36ms | **1.49x** | 9.74MB |
+| lz4 | **8.88ms** | 39.0ms | **4.39x** | **2.79ms** | 4.13ms | **1.48x** | 10.6MB |
 
 </div>
 
@@ -170,10 +170,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | Arrow C++ Write | W ratio | Carquet Read | Arrow C++ Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **0.97ms** | 3.18ms | **3.28x** | **0.04ms** | 1.73ms | **43.2x**\* | 1.91MB |
-| snappy | **3.10ms** | 5.47ms | **1.76x** | **0.68ms** | 5.14ms | **7.56x** | 1.06MB |
-| zstd | **3.69ms** | 9.36ms | **2.54x** | **1.02ms** | 3.83ms | **3.75x** | 0.97MB |
-| lz4 | **3.30ms** | 5.25ms | **1.59x** | **0.55ms** | 2.27ms | **4.13x** | 1.06MB |
+| none | **1.06ms** | 2.34ms | **2.21x** | **0.04ms** | 1.54ms | **38.5x**\* | 1.91MB |
+| snappy | **2.21ms** | 3.93ms | **1.78x** | **0.53ms** | 4.21ms | **7.94x** | 1.06MB |
+| zstd | **2.62ms** | 6.13ms | **2.34x** | **0.53ms** | 2.86ms | **5.40x** | 0.97MB |
+| lz4 | **2.27ms** | 3.83ms | **1.69x** | **0.90ms** | 1.94ms | **2.16x** | 1.06MB |
 
 </div>
 
@@ -185,10 +185,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | PyArrow Write | W ratio | Carquet Read | PyArrow Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **76.7ms** | 362ms | **4.72x** | **1.41ms** | 211ms | **149.7x**\* | 190.7MB |
-| snappy | **90.5ms** | 612ms | **6.77x** | **35.7ms** | 349ms | **9.80x** | 94.9MB |
-| zstd | **90.8ms** | 968ms | **10.7x** | **36.0ms** | 336ms | **9.31x** | 91.2MB |
-| lz4 | **90.9ms** | 607ms | **6.68x** | **37.4ms** | 245ms | **6.55x** | 94.9MB |
+| none | **47.2ms** | 276ms | **5.84x** | **1.57ms** | 39.7ms | **25.3x**\* | 190.7MB |
+| snappy | **45.3ms** | 426ms | **9.42x** | **14.2ms** | 135ms | **9.50x** | 94.9MB |
+| zstd | **45.2ms** | 649ms | **14.4x** | **15.1ms** | 129ms | **8.56x** | 91.2MB |
+| lz4 | **43.3ms** | 415ms | **9.59x** | **16.8ms** | 54.8ms | **3.26x** | 95.0MB |
 
 </div>
 
@@ -200,10 +200,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | PyArrow Write | W ratio | Carquet Read | PyArrow Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **8.18ms** | 36.6ms | **4.47x** | **0.19ms** | 8.92ms | **46.9x**\* | 19.1MB |
-| snappy | **10.8ms** | 62.9ms | **5.85x** | **4.36ms** | 17.1ms | **3.92x** | 10.6MB |
-| zstd | **13.6ms** | 99.5ms | **7.31x** | **4.70ms** | 18.6ms | **3.95x** | 9.74MB |
-| lz4 | **11.1ms** | 62.6ms | **5.65x** | **4.27ms** | 10.4ms | **2.45x** | 10.6MB |
+| none | **9.27ms** | 28.2ms | **3.04x** | **0.22ms** | 4.28ms | **19.5x**\* | 19.1MB |
+| snappy | **9.07ms** | 43.1ms | **4.75x** | **2.70ms** | 8.52ms | **3.16x** | 10.6MB |
+| zstd | **10.2ms** | 65.4ms | **6.41x** | **2.93ms** | 7.24ms | **2.47x** | 9.74MB |
+| lz4 | **8.88ms** | 41.9ms | **4.71x** | **2.79ms** | 5.03ms | **1.80x** | 10.6MB |
 
 </div>
 
@@ -215,10 +215,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | PyArrow Write | W ratio | Carquet Read | PyArrow Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **0.97ms** | 3.60ms | **3.71x** | **0.04ms** | 1.49ms | **37.2x**\* | 1.91MB |
-| snappy | **3.10ms** | 6.33ms | **2.04x** | **0.68ms** | 5.21ms | **7.66x** | 1.06MB |
-| zstd | **3.69ms** | 9.94ms | **2.69x** | **1.02ms** | 5.45ms | **5.34x** | 0.97MB |
-| lz4 | **3.30ms** | 6.28ms | **1.90x** | **0.55ms** | 2.30ms | **4.18x** | 1.06MB |
+| none | **1.06ms** | 2.73ms | **2.58x** | **0.04ms** | 1.17ms | **29.2x**\* | 1.91MB |
+| snappy | **2.21ms** | 4.24ms | **1.92x** | **0.53ms** | 2.35ms | **4.43x** | 1.06MB |
+| zstd | **2.62ms** | 6.55ms | **2.50x** | **0.53ms** | 2.89ms | **5.45x** | 0.97MB |
+| lz4 | **2.27ms** | 4.16ms | **1.83x** | **0.90ms** | 1.26ms | **1.40x** | 1.06MB |
 
 </div>
 
@@ -230,10 +230,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | fastparquet Write | W ratio | Carquet Read | fastparquet Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **76.7ms** | 222ms | **2.90x** | **1.41ms** | 105ms | **74.2x**\* | 190.7MB |
-| snappy | **90.5ms** | 499ms | **5.51x** | **35.7ms** | 243ms | **6.82x** | 94.9MB |
-| zstd | **90.8ms** | 929ms | **10.2x** | **36.0ms** | 410ms | **11.4x** | 91.2MB |
-| lz4 | **90.9ms** | 484ms | **5.32x** | **37.4ms** | 174ms | **4.66x** | 94.9MB |
+| none | **47.2ms** | 197ms | **4.16x** | **1.57ms** | 85.6ms | **54.5x**\* | 190.7MB |
+| snappy | **45.3ms** | 393ms | **8.68x** | **14.2ms** | 167ms | **11.8x** | 94.9MB |
+| zstd | **45.2ms** | 652ms | **14.4x** | **15.1ms** | 281ms | **18.6x** | 91.2MB |
+| lz4 | **43.3ms** | 371ms | **8.58x** | **16.8ms** | 107ms | **6.37x** | 95.0MB |
 
 </div>
 
@@ -245,10 +245,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | fastparquet Write | W ratio | Carquet Read | fastparquet Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **8.18ms** | 32.6ms | **3.99x** | **0.19ms** | 9.84ms | **51.8x**\* | 19.1MB |
-| snappy | **10.8ms** | 59.6ms | **5.54x** | **4.36ms** | 23.7ms | **5.43x** | 10.6MB |
-| zstd | **13.6ms** | 99.4ms | **7.31x** | **4.70ms** | 39.8ms | **8.46x** | 9.74MB |
-| lz4 | **11.1ms** | 58.9ms | **5.31x** | **4.27ms** | 16.3ms | **3.81x** | 10.6MB |
+| none | **9.27ms** | 23.1ms | **2.49x** | **0.22ms** | 7.61ms | **34.6x**\* | 19.1MB |
+| snappy | **9.07ms** | 42.6ms | **4.70x** | **2.70ms** | 17.1ms | **6.35x** | 10.6MB |
+| zstd | **10.2ms** | 67.1ms | **6.58x** | **2.93ms** | 27.5ms | **9.39x** | 9.74MB |
+| lz4 | **8.88ms** | 40.3ms | **4.54x** | **2.79ms** | 9.96ms | **3.57x** | 10.6MB |
 
 </div>
 
@@ -260,10 +260,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | fastparquet Write | W ratio | Carquet Read | fastparquet Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **0.97ms** | 3.46ms | **3.57x** | **0.04ms** | 1.90ms | **47.5x**\* | 1.91MB |
-| snappy | **3.10ms** | 6.22ms | **2.01x** | **0.68ms** | 3.35ms | **4.93x** | 1.06MB |
-| zstd | **3.69ms** | 10.4ms | **2.82x** | **1.02ms** | 4.95ms | **4.85x** | 0.97MB |
-| lz4 | **3.30ms** | 6.19ms | **1.88x** | **0.55ms** | 2.62ms | **4.76x** | 1.06MB |
+| none | **1.06ms** | 2.46ms | **2.32x** | **0.04ms** | 1.22ms | **30.5x**\* | 1.91MB |
+| snappy | **2.21ms** | 4.51ms | **2.04x** | **0.53ms** | 2.26ms | **4.26x** | 1.06MB |
+| zstd | **2.62ms** | 7.03ms | **2.68x** | **0.53ms** | 3.17ms | **5.98x** | 0.97MB |
+| lz4 | **2.27ms** | 4.57ms | **2.01x** | **0.90ms** | 1.59ms | **1.77x** | 1.06MB |
 
 </div>
 
@@ -275,10 +275,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | polars Write | W ratio | Carquet Read | polars Read | R ratio | Carquet Size | polars Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **76.7ms** | 106ms | **1.38x** | **1.41ms** | 122ms | **86.8x**\* | 190.7MB | 105.1MB |
-| snappy | **90.5ms** | 110ms | **1.22x** | **35.7ms** | 88.0ms | **2.47x** | 94.9MB | 103.8MB |
-| zstd | **90.8ms** | 125ms | **1.38x** | **36.0ms** | 123ms | **3.41x** | 91.2MB | 98.1MB |
-| lz4 | **90.9ms** | 107ms | **1.18x** | **37.4ms** | 98.0ms | **2.62x** | 94.9MB | 104.2MB |
+| none | **47.2ms** | 79.0ms | **1.67x** | **1.57ms** | 48.0ms | **30.6x**\* | 190.7MB | 105.1MB |
+| snappy | **45.3ms** | 77.6ms | **1.71x** | **14.2ms** | 45.2ms | **3.18x** | 94.9MB | 103.8MB |
+| zstd | **45.2ms** | 83.6ms | **1.85x** | **15.1ms** | 63.2ms | **4.18x** | 91.2MB | 98.1MB |
+| lz4 | **43.3ms** | 82.5ms | **1.91x** | **16.8ms** | 45.1ms | **2.69x** | 95.0MB | 104.2MB |
 
 </div>
 
@@ -290,10 +290,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | polars Write | W ratio | Carquet Read | polars Read | R ratio | Carquet Size | polars Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **8.18ms** | 13.3ms | **1.63x** | **0.19ms** | 8.83ms | **46.5x**\* | 19.1MB | 12.6MB |
-| snappy | **10.8ms** | 14.0ms | **1.30x** | **4.36ms** | 11.1ms | **2.54x** | 10.6MB | 11.5MB |
-| zstd | **13.6ms** | 16.1ms | **1.18x** | **4.70ms** | 13.9ms | **2.95x** | 9.74MB | 10.1MB |
-| lz4 | **11.1ms** | 14.4ms | **1.30x** | **4.27ms** | 11.1ms | **2.60x** | 10.6MB | 11.5MB |
+| none | **9.27ms** | 10.1ms | **1.09x** | **0.22ms** | 6.17ms | **28.0x**\* | 19.1MB | 12.6MB |
+| snappy | **9.07ms** | 10.2ms | **1.12x** | **2.70ms** | 6.62ms | **2.45x** | 10.6MB | 11.5MB |
+| zstd | **10.2ms** | 10.8ms | **1.06x** | **2.93ms** | 8.44ms | **2.88x** | 9.74MB | 10.1MB |
+| lz4 | **8.88ms** | 10.5ms | **1.18x** | **2.79ms** | 6.92ms | **2.48x** | 10.6MB | 11.5MB |
 
 </div>
 
@@ -305,10 +305,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | polars Write | W ratio | Carquet Read | polars Read | R ratio | Carquet Size | polars Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **0.97ms** | 6.43ms | **6.63x** | **0.04ms** | 4.45ms | **111.2x**\* | 1.91MB | 1.26MB |
-| snappy | **3.10ms** | 8.57ms | **2.76x** | **0.68ms** | 5.71ms | **8.40x** | 1.06MB | 1.15MB |
-| zstd | **3.69ms** | 10.7ms | **2.89x** | **1.02ms** | 9.13ms | **8.95x** | 0.97MB | 1.01MB |
-| lz4 | **3.30ms** | 8.96ms | **2.72x** | **0.55ms** | 5.93ms | **10.8x** | 1.06MB | 1.15MB |
+| none | **1.06ms** | 3.35ms | **3.16x** | **0.04ms** | 2.19ms | **54.8x**\* | 1.91MB | 1.26MB |
+| snappy | **2.21ms** | 3.69ms | **1.67x** | **0.53ms** | 2.97ms | **5.60x** | 1.06MB | 1.15MB |
+| zstd | **2.62ms** | 4.68ms | **1.79x** | **0.53ms** | 4.55ms | **8.58x** | 0.97MB | 1.01MB |
+| lz4 | **2.27ms** | 3.72ms | **1.64x** | **0.90ms** | 3.00ms | **3.33x** | 1.06MB | 1.15MB |
 
 </div>
 
@@ -320,10 +320,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | DuckDB Write | W ratio | Carquet Read | DuckDB Read | R ratio | Carquet Size | DuckDB Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **76.7ms** | 404ms | **5.27x** | **1.41ms** | 215ms | **152.5x**\* | 190.7MB | 106.9MB |
-| snappy | **90.5ms** | 422ms | **4.67x** | **35.7ms** | 218ms | **6.10x** | 94.9MB | 105.7MB |
-| zstd | **90.8ms** | 491ms | **5.41x** | **36.0ms** | 283ms | **7.84x** | 91.2MB | 100.2MB |
-| lz4 | **90.9ms** | 436ms | **4.80x** | **37.4ms** | 229ms | **6.11x** | 94.9MB | 106.1MB |
+| none | **47.2ms** | 340ms | **7.21x** | **1.57ms** | 38.3ms | **24.4x**\* | 190.7MB | 105.7MB |
+| snappy | **45.3ms** | 302ms | **6.67x** | **14.2ms** | 44.2ms | **3.11x** | 94.9MB | 104.5MB |
+| zstd | **45.2ms** | 320ms | **7.09x** | **15.1ms** | 51.2ms | **3.39x** | 91.2MB | 99.1MB |
+| lz4 | **43.3ms** | 321ms | **7.41x** | **16.8ms** | 40.1ms | **2.39x** | 95.0MB | 104.9MB |
 
 </div>
 
@@ -335,10 +335,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | DuckDB Write | W ratio | Carquet Read | DuckDB Read | R ratio | Carquet Size | DuckDB Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **8.18ms** | 53.1ms | **6.49x** | **0.19ms** | 17.6ms | **92.4x**\* | 19.1MB | 16.1MB |
-| snappy | **10.8ms** | 54.0ms | **5.02x** | **4.36ms** | 23.8ms | **5.45x** | 10.6MB | 12.4MB |
-| zstd | **13.6ms** | 55.9ms | **4.11x** | **4.70ms** | 30.8ms | **6.56x** | 9.74MB | 9.92MB |
-| lz4 | **11.1ms** | 57.0ms | **5.14x** | **4.27ms** | 20.2ms | **4.72x** | 10.6MB | 12.3MB |
+| none | **9.27ms** | 39.0ms | **4.21x** | **0.22ms** | 7.33ms | **33.3x**\* | 19.1MB | 16.1MB |
+| snappy | **9.07ms** | 37.2ms | **4.10x** | **2.70ms** | 7.31ms | **2.71x** | 10.6MB | 12.4MB |
+| zstd | **10.2ms** | 41.9ms | **4.11x** | **2.93ms** | 10.9ms | **3.73x** | 9.74MB | 9.92MB |
+| lz4 | **8.88ms** | 40.5ms | **4.56x** | **2.79ms** | 8.07ms | **2.89x** | 10.6MB | 12.3MB |
 
 </div>
 
@@ -350,10 +350,10 @@ The **same-file cross-read** benchmark is the fairest comparison: both libraries
 
 | Codec | Carquet Write | DuckDB Write | W ratio | Carquet Read | DuckDB Read | R ratio | Carquet Size | DuckDB Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **0.97ms** | 7.03ms | **7.25x** | **0.04ms** | 3.21ms | **80.2x**\* | 1.91MB | 1.61MB |
-| snappy | **3.10ms** | 8.53ms | **2.75x** | **0.68ms** | 4.45ms | **6.54x** | 1.06MB | 1.24MB |
-| zstd | **3.69ms** | 11.5ms | **3.12x** | **1.02ms** | 5.55ms | **5.44x** | 0.97MB | 0.99MB |
-| lz4 | **3.30ms** | 8.82ms | **2.67x** | **0.55ms** | 3.64ms | **6.62x** | 1.06MB | 1.23MB |
+| none | **1.06ms** | 3.91ms | **3.69x** | **0.04ms** | 4.62ms | **115.5x**\* | 1.91MB | 1.61MB |
+| snappy | **2.21ms** | 5.39ms | **2.44x** | **0.53ms** | 7.46ms | **14.1x** | 1.06MB | 1.23MB |
+| zstd | **2.62ms** | 6.78ms | **2.59x** | **0.53ms** | 8.72ms | **16.5x** | 0.97MB | 0.99MB |
+| lz4 | **2.27ms** | 5.43ms | **2.39x** | **0.90ms** | 6.44ms | **7.16x** | 1.06MB | 1.23MB |
 
 </div>
 
@@ -367,14 +367,14 @@ Both libraries read the **same** Parquet file, the fairest apples-to-apples comp
 
 | Codec | Writer | Carquet Read | Arrow C++ Read | Ratio |
 |-------|--------|-------------|----------------|-------|
-| none | Carquet | **1.67ms** | 72.8ms | **43.6x**\* |
-| none | Arrow | **7.49ms** | 51.7ms | **6.91x**\* |
-| snappy | Carquet | **38.5ms** | 79.2ms | **2.06x** |
-| snappy | Arrow | **34.2ms** | 93.7ms | **2.74x** |
-| zstd | Carquet | **36.1ms** | 80.0ms | **2.22x** |
-| zstd | Arrow | **45.0ms** | 76.3ms | **1.70x** |
-| lz4 | Carquet | **36.0ms** | 82.2ms | **2.28x** |
-| lz4 | Arrow | **27.4ms** | 49.4ms | **1.81x** |
+| none | Carquet | **1.54ms** | 35.2ms | **22.9x**\* |
+| none | Arrow | **8.86ms** | 30.8ms | **3.48x**\* |
+| snappy | Carquet | **17.8ms** | 30.5ms | **1.72x** |
+| snappy | Arrow | **15.9ms** | 51.3ms | **3.22x** |
+| zstd | Carquet | **19.4ms** | 31.3ms | **1.61x** |
+| zstd | Arrow | **15.7ms** | 41.7ms | **2.66x** |
+| lz4 | Carquet | **14.3ms** | 30.9ms | **2.15x** |
+| lz4 | Arrow | **15.4ms** | 32.0ms | **2.08x** |
 
 </div>
 
@@ -388,14 +388,14 @@ Each library reads the file carquet's benchmark writes and the file polars write
 
 | Codec | Writer | Carquet Read | polars Read | Ratio | File |
 |-------|--------|-------------|-------------|-------|------|
-| none | Carquet | **1.65ms** | 76.2ms | **46.2x**\* | 190.7MB |
-| none | polars | **42.0ms** | 75.8ms | **1.81x** | 105.1MB |
-| snappy | Carquet | **36.9ms** | 103ms | **2.78x** | 94.9MB |
-| snappy | polars | **45.0ms** | 95.5ms | **2.12x** | 103.8MB |
-| zstd | Carquet | **38.6ms** | 149ms | **3.85x** | 91.2MB |
-| zstd | polars | **46.0ms** | 89.3ms | **1.94x** | 98.1MB |
-| lz4 | Carquet | **39.8ms** | 135ms | **3.40x** | 94.9MB |
-| lz4 | polars | **46.3ms** | 79.4ms | **1.71x** | 104.2MB |
+| none | Carquet | **1.55ms** | 38.0ms | **24.5x**\* | 190.7MB |
+| none | polars | **27.7ms** | 38.6ms | **1.39x** | 105.1MB |
+| snappy | Carquet | **14.6ms** | 65.7ms | **4.52x** | 94.9MB |
+| snappy | polars | **30.6ms** | 34.5ms | **1.13x** | 103.8MB |
+| zstd | Carquet | **18.0ms** | 72.3ms | **4.02x** | 91.2MB |
+| zstd | polars | **32.9ms** | 53.6ms | **1.63x** | 98.1MB |
+| lz4 | Carquet | **16.7ms** | 69.3ms | **4.14x** | 95.0MB |
+| lz4 | polars | **29.7ms** | 36.2ms | **1.22x** | 104.2MB |
 
 </div>
 

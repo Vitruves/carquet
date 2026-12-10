@@ -1573,11 +1573,22 @@ static carquet_status_t dict_fallback_to_plain(
     while (row_off < total) {
         int64_t rows = total - row_off;
         if (rows > max_rows) rows = max_rows;
+        if (writer->max_rows_per_page > 0 && rows > writer->max_rows_per_page) {
+            rows = writer->max_rows_per_page;
+        }
 
         const int16_t* dl = writer->max_def_level > 0
             ? writer->dict_def_levels + row_off : NULL;
         const int16_t* rl = (writer->max_rep_level > 0 && writer->dict_rep_levels)
             ? writer->dict_rep_levels + row_off : NULL;
+
+        /* Never split a repeated record across pages (Parquet V2 & OffsetIndex
+         * require complete logical rows per data page). */
+        if (rl) {
+            while (row_off + rows < total && writer->dict_rep_levels[row_off + rows] != 0) {
+                rows++;
+            }
+        }
 
         /* Count non-null values in this row span. */
         int64_t nn = rows;

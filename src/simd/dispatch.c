@@ -78,6 +78,14 @@ typedef int64_t (*expand_bits_32_fn)(uint32_t* dst, const uint8_t* src, int64_t 
 typedef int64_t (*expand_bits_64_fn)(uint64_t* dst, const uint8_t* src, int64_t ndense,
                                      const uint8_t* bm, int64_t at, int64_t n,
                                      int64_t* consumed);
+typedef int64_t (*gather_bits_32_fn)(uint32_t* dst, const void* dict,
+                                     const uint32_t* idx, int64_t nidx,
+                                     const uint8_t* bm, int64_t at, int64_t n,
+                                     int64_t* consumed);
+typedef int64_t (*gather_bits_64_fn)(uint64_t* dst, const void* dict,
+                                     const uint32_t* idx, int64_t nidx,
+                                     const uint8_t* bm, int64_t at, int64_t n,
+                                     int64_t* consumed);
 typedef void (*minmax_i32_fn)(const int32_t* values, int64_t count, int32_t* min_value, int32_t* max_value);
 typedef void (*minmax_i64_fn)(const int64_t* values, int64_t count, int64_t* min_value, int64_t* max_value);
 typedef void (*minmax_float_fn)(const float* values, int64_t count, float* min_value, float* max_value);
@@ -335,10 +343,14 @@ static void scalar_build_null_bitmap(const int16_t* def_levels, int64_t count,
         if (def_levels[base + 7] == max_def_level) present_bits |= 0x80;
         null_bitmap[b] = present_bits;
     }
-    for (int64_t j = full_bytes * 8; j < count; j++) {
-        if (def_levels[j] == max_def_level) {
-            null_bitmap[j / 8] |= (1 << (j % 8));
+    if (full_bytes * 8 < count) {
+        uint8_t tail = 0;
+        for (int64_t j = full_bytes * 8; j < count; j++) {
+            if (def_levels[j] == max_def_level) {
+                tail |= (uint8_t)(1u << (j - full_bytes * 8));
+            }
         }
+        null_bitmap[full_bytes] = tail;
     }
 }
 
@@ -672,12 +684,52 @@ extern void carquet_avx512_byte_stream_split_encode_double(const double* values,
                                                             uint8_t* output);
 extern void carquet_avx512_byte_stream_split_decode_double(const uint8_t* data, int64_t count,
                                                             double* values);
+extern void carquet_avx512vbmi_byte_stream_split_encode_float(const float* values, int64_t count,
+                                                               uint8_t* output);
+extern void carquet_avx512vbmi_byte_stream_split_decode_float(const uint8_t* data, int64_t count,
+                                                               float* values);
+extern void carquet_avx512vbmi_byte_stream_split_encode_double(const double* values, int64_t count,
+                                                                uint8_t* output);
+extern void carquet_avx512vbmi_byte_stream_split_decode_double(const uint8_t* data, int64_t count,
+                                                                double* values);
+extern void carquet_avx512_bitunpack8_1bit(const uint8_t* input, uint32_t* values);
+extern void carquet_avx512_bitunpack8_2bit(const uint8_t* input, uint32_t* values);
+extern void carquet_avx512_bitunpack8_3bit(const uint8_t* input, uint32_t* values);
 extern void carquet_avx512_bitunpack8_4bit(const uint8_t* input, uint32_t* values);
 extern void carquet_avx512_bitunpack8_8bit(const uint8_t* input, uint32_t* values);
 extern void carquet_avx512_bitunpack8_16bit(const uint8_t* input, uint32_t* values);
+extern void carquet_avx512_bitunpack32_1bit(const uint8_t* input, uint32_t* values);
+extern void carquet_avx512_bitunpack32_2bit(const uint8_t* input, uint32_t* values);
+extern void carquet_avx512_bitunpack32_3bit(const uint8_t* input, uint32_t* values);
 extern void carquet_avx512_bitunpack32_4bit(const uint8_t* input, uint32_t* values);
 extern void carquet_avx512_bitunpack32_8bit(const uint8_t* input, uint32_t* values);
 extern void carquet_avx512_bitunpack16_16bit(const uint8_t* input, uint32_t* values);
+extern void carquet_avx512_bitunpack32_16bit(const uint8_t* input, uint32_t* values);
+extern void carquet_avx512_bitunpack32_32bit(const uint8_t* input, uint32_t* values);
+#define CQ_AVX512_BU32_DECL(W) \
+    extern void carquet_avx512_bitunpack32_##W##bit(const uint8_t* input, uint32_t* values); \
+    extern void carquet_avx512vbmi_bitunpack32_##W##bit(const uint8_t* input, uint32_t* values);
+CQ_AVX512_BU32_DECL(5)  CQ_AVX512_BU32_DECL(6)  CQ_AVX512_BU32_DECL(7)
+CQ_AVX512_BU32_DECL(9)  CQ_AVX512_BU32_DECL(10) CQ_AVX512_BU32_DECL(11) CQ_AVX512_BU32_DECL(12)
+CQ_AVX512_BU32_DECL(13) CQ_AVX512_BU32_DECL(14) CQ_AVX512_BU32_DECL(15)
+CQ_AVX512_BU32_DECL(17) CQ_AVX512_BU32_DECL(18) CQ_AVX512_BU32_DECL(19) CQ_AVX512_BU32_DECL(20)
+CQ_AVX512_BU32_DECL(21) CQ_AVX512_BU32_DECL(22) CQ_AVX512_BU32_DECL(23) CQ_AVX512_BU32_DECL(24)
+CQ_AVX512_BU32_DECL(25)
+#undef CQ_AVX512_BU32_DECL
+#define CQ_AVX512_BUHI_DECL(W) \
+    extern void carquet_avx512vbmi_bitunpack8_##W##bit(const uint8_t* input, uint32_t* values); \
+    extern void carquet_avx512vbmi_bitunpack32_##W##bit(const uint8_t* input, uint32_t* values);
+CQ_AVX512_BUHI_DECL(26) CQ_AVX512_BUHI_DECL(27) CQ_AVX512_BUHI_DECL(28)
+CQ_AVX512_BUHI_DECL(29) CQ_AVX512_BUHI_DECL(30) CQ_AVX512_BUHI_DECL(31)
+#undef CQ_AVX512_BUHI_DECL
+extern int64_t carquet_avx512_gather_bits_32(uint32_t* dst, const void* dict,
+                                             const uint32_t* idx, int64_t nidx,
+                                             const uint8_t* bm, int64_t at, int64_t n,
+                                             int64_t* consumed);
+extern int64_t carquet_avx512_gather_bits_64(uint64_t* dst, const void* dict,
+                                             const uint32_t* idx, int64_t nidx,
+                                             const uint8_t* bm, int64_t at, int64_t n,
+                                             int64_t* consumed);
 extern void carquet_avx512_unpack_bools(const uint8_t* input, uint8_t* output, int64_t count);
 extern void carquet_avx512_pack_bools(const uint8_t* input, uint8_t* output, int64_t count);
 extern void carquet_avx512_match_copy(uint8_t* dst, const uint8_t* src, size_t len, size_t offset);
@@ -686,10 +738,25 @@ extern int64_t carquet_avx512_count_non_nulls(const int16_t* def_levels, int64_t
 extern void carquet_avx512_build_null_bitmap(const int16_t* def_levels, int64_t count,
                                               int16_t max_def_level, uint8_t* null_bitmap);
 extern void carquet_avx512_fill_def_levels(int16_t* def_levels, int64_t count, int16_t value);
+extern bool carquet_avx512_levels_to_bits(const int16_t* levels, int64_t count, uint64_t* bits);
+extern int64_t carquet_avx512_expand_bits_32(uint32_t* dst, const uint8_t* src, int64_t ndense,
+                                              const uint8_t* bm, int64_t at, int64_t n,
+                                              int64_t* consumed);
+extern int64_t carquet_avx512_expand_bits_64(uint64_t* dst, const uint8_t* src, int64_t ndense,
+                                              const uint8_t* bm, int64_t at, int64_t n,
+                                              int64_t* consumed);
 extern void carquet_avx512_minmax_i32(const int32_t* values, int64_t count, int32_t* min_value, int32_t* max_value);
 extern void carquet_avx512_minmax_i64(const int64_t* values, int64_t count, int64_t* min_value, int64_t* max_value);
 extern void carquet_avx512_minmax_float(const float* values, int64_t count, float* min_value, float* max_value);
 extern void carquet_avx512_minmax_double(const double* values, int64_t count, double* min_value, double* max_value);
+extern void carquet_avx512_copy_minmax_i32(const int32_t* values, int64_t count, int32_t* output,
+                                            int32_t* min_value, int32_t* max_value);
+extern void carquet_avx512_copy_minmax_i64(const int64_t* values, int64_t count, int64_t* output,
+                                            int64_t* min_value, int64_t* max_value);
+extern void carquet_avx512_copy_minmax_float(const float* values, int64_t count, float* output,
+                                              float* min_value, float* max_value);
+extern void carquet_avx512_copy_minmax_double(const double* values, int64_t count, double* output,
+                                               double* min_value, double* max_value);
 extern int64_t carquet_avx512_find_run_length_i32(const int32_t* values, int64_t count);
 #endif
 
@@ -861,6 +928,8 @@ typedef struct {
     levels_to_bits_fn levels_to_bits;
     expand_bits_32_fn expand_bits_32;   /* NULL: no kernel, the caller's loop */
     expand_bits_64_fn expand_bits_64;
+    gather_bits_32_fn gather_bits_32;   /* NULL: no kernel, the caller's loop */
+    gather_bits_64_fn gather_bits_64;
     minmax_i32_fn minmax_i32;
     minmax_i64_fn minmax_i64;
     minmax_float_fn minmax_float;
@@ -1110,9 +1179,9 @@ void carquet_simd_dispatch_init(void) {
 #endif
 
 #ifdef CARQUET_ENABLE_AVX512
-    /* The AVX-512 objects are compiled with -mavx512bw/-mavx512vl, so all
-     * three feature bits must be present (and OS-enabled, see detect.c). */
-    if (cpu->has_avx512f && cpu->has_avx512bw && cpu->has_avx512vl) {
+    /* The AVX-512 objects are compiled with -mavx512f/bw/vl/dq/cd -mbmi2 -mpopcnt,
+     * so require has_avx2 (which guarantees BMI1/BMI2/FMA) and F+CD+DQ+BW+VL. */
+    if (cpu->has_avx2 && cpu->has_avx512f && cpu->has_avx512bw && cpu->has_avx512vl) {
         g_dispatch.prefix_sum_i32 = carquet_avx512_prefix_sum_i32;
         g_dispatch.prefix_sum_i64 = carquet_avx512_prefix_sum_i64;
         g_dispatch.gather_i32 = carquet_avx512_gather_i32;
@@ -1127,17 +1196,62 @@ void carquet_simd_dispatch_init(void) {
         g_dispatch.byte_split_decode_float = carquet_avx512_byte_stream_split_decode_float;
         g_dispatch.byte_split_encode_double = carquet_avx512_byte_stream_split_encode_double;
         g_dispatch.byte_split_decode_double = carquet_avx512_byte_stream_split_decode_double;
+        if (cpu->has_avx512vbmi) {
+            g_dispatch.byte_split_encode_float = carquet_avx512vbmi_byte_stream_split_encode_float;
+            g_dispatch.byte_split_decode_float = carquet_avx512vbmi_byte_stream_split_decode_float;
+            g_dispatch.byte_split_encode_double = carquet_avx512vbmi_byte_stream_split_encode_double;
+            g_dispatch.byte_split_decode_double = carquet_avx512vbmi_byte_stream_split_decode_double;
+        }
+        g_dispatch.bitunpack8_u32[1] = carquet_avx512_bitunpack8_1bit;
+        g_dispatch.bitunpack8_u32[2] = carquet_avx512_bitunpack8_2bit;
+        g_dispatch.bitunpack8_u32[3] = carquet_avx512_bitunpack8_3bit;
         g_dispatch.bitunpack8_u32[4] = carquet_avx512_bitunpack8_4bit;
         g_dispatch.bitunpack8_u32[8] = carquet_avx512_bitunpack8_8bit;
         g_dispatch.bitunpack8_u32[16] = carquet_avx512_bitunpack8_16bit;
-        /* Wide: 32 (4/8-bit) or 16 (16-bit) values per call. Verified
-         * against the scalar unpacker by test_bitunpack_wide. */
+        /* Wide 32-value kernels across all widths 1..25 and 32. */
+        g_dispatch.bitunpack_wide_fn[1] = carquet_avx512_bitunpack32_1bit;
+        g_dispatch.bitunpack_wide_vals[1] = 32;
+        g_dispatch.bitunpack_wide_fn[2] = carquet_avx512_bitunpack32_2bit;
+        g_dispatch.bitunpack_wide_vals[2] = 32;
+        g_dispatch.bitunpack_wide_fn[3] = carquet_avx512_bitunpack32_3bit;
+        g_dispatch.bitunpack_wide_vals[3] = 32;
         g_dispatch.bitunpack_wide_fn[4] = carquet_avx512_bitunpack32_4bit;
         g_dispatch.bitunpack_wide_vals[4] = 32;
         g_dispatch.bitunpack_wide_fn[8] = carquet_avx512_bitunpack32_8bit;
         g_dispatch.bitunpack_wide_vals[8] = 32;
-        g_dispatch.bitunpack_wide_fn[16] = carquet_avx512_bitunpack16_16bit;
-        g_dispatch.bitunpack_wide_vals[16] = 16;
+        g_dispatch.bitunpack_wide_fn[16] = carquet_avx512_bitunpack32_16bit;
+        g_dispatch.bitunpack_wide_vals[16] = 32;
+        g_dispatch.bitunpack_wide_fn[32] = carquet_avx512_bitunpack32_32bit;
+        g_dispatch.bitunpack_wide_vals[32] = 32;
+#define CQ_AVX512_BU32_SET(W) \
+        g_dispatch.bitunpack_wide_fn[W] = carquet_avx512_bitunpack32_##W##bit; \
+        g_dispatch.bitunpack_wide_vals[W] = 32;
+        CQ_AVX512_BU32_SET(5)  CQ_AVX512_BU32_SET(6)  CQ_AVX512_BU32_SET(7)
+        CQ_AVX512_BU32_SET(9)  CQ_AVX512_BU32_SET(10) CQ_AVX512_BU32_SET(11) CQ_AVX512_BU32_SET(12)
+        CQ_AVX512_BU32_SET(13) CQ_AVX512_BU32_SET(14) CQ_AVX512_BU32_SET(15)
+        CQ_AVX512_BU32_SET(17) CQ_AVX512_BU32_SET(18) CQ_AVX512_BU32_SET(19) CQ_AVX512_BU32_SET(20)
+        CQ_AVX512_BU32_SET(21) CQ_AVX512_BU32_SET(22) CQ_AVX512_BU32_SET(23) CQ_AVX512_BU32_SET(24)
+        CQ_AVX512_BU32_SET(25)
+#undef CQ_AVX512_BU32_SET
+        if (cpu->has_avx512vbmi) {
+#define CQ_AVX512_VBMI32_SET(W) \
+            g_dispatch.bitunpack_wide_fn[W] = carquet_avx512vbmi_bitunpack32_##W##bit; \
+            g_dispatch.bitunpack_wide_vals[W] = 32;
+            CQ_AVX512_VBMI32_SET(5)  CQ_AVX512_VBMI32_SET(6)  CQ_AVX512_VBMI32_SET(7)
+            CQ_AVX512_VBMI32_SET(9)  CQ_AVX512_VBMI32_SET(10) CQ_AVX512_VBMI32_SET(11) CQ_AVX512_VBMI32_SET(12)
+            CQ_AVX512_VBMI32_SET(13) CQ_AVX512_VBMI32_SET(14) CQ_AVX512_VBMI32_SET(15)
+            CQ_AVX512_VBMI32_SET(17) CQ_AVX512_VBMI32_SET(18) CQ_AVX512_VBMI32_SET(19) CQ_AVX512_VBMI32_SET(20)
+            CQ_AVX512_VBMI32_SET(21) CQ_AVX512_VBMI32_SET(22) CQ_AVX512_VBMI32_SET(23) CQ_AVX512_VBMI32_SET(24)
+            CQ_AVX512_VBMI32_SET(25)
+#undef CQ_AVX512_VBMI32_SET
+#define CQ_AVX512_VBMIHI_SET(W) \
+            g_dispatch.bitunpack8_u32[W] = carquet_avx512vbmi_bitunpack8_##W##bit; \
+            g_dispatch.bitunpack_wide_fn[W] = carquet_avx512vbmi_bitunpack32_##W##bit; \
+            g_dispatch.bitunpack_wide_vals[W] = 32;
+            CQ_AVX512_VBMIHI_SET(26) CQ_AVX512_VBMIHI_SET(27) CQ_AVX512_VBMIHI_SET(28)
+            CQ_AVX512_VBMIHI_SET(29) CQ_AVX512_VBMIHI_SET(30) CQ_AVX512_VBMIHI_SET(31)
+#undef CQ_AVX512_VBMIHI_SET
+        }
         g_dispatch.unpack_bools = carquet_avx512_unpack_bools;
         g_dispatch.pack_bools = carquet_avx512_pack_bools;
         g_dispatch.match_copy = carquet_avx512_match_copy;
@@ -1145,10 +1259,19 @@ void carquet_simd_dispatch_init(void) {
         g_dispatch.count_non_nulls = carquet_avx512_count_non_nulls;
         g_dispatch.build_null_bitmap = carquet_avx512_build_null_bitmap;
         g_dispatch.fill_def_levels = carquet_avx512_fill_def_levels;
+        g_dispatch.levels_to_bits = carquet_avx512_levels_to_bits;
+        g_dispatch.expand_bits_32 = carquet_avx512_expand_bits_32;
+        g_dispatch.expand_bits_64 = carquet_avx512_expand_bits_64;
+        g_dispatch.gather_bits_32 = carquet_avx512_gather_bits_32;
+        g_dispatch.gather_bits_64 = carquet_avx512_gather_bits_64;
         g_dispatch.minmax_i32 = carquet_avx512_minmax_i32;
         g_dispatch.minmax_i64 = carquet_avx512_minmax_i64;
         g_dispatch.minmax_float = carquet_avx512_minmax_float;
         g_dispatch.minmax_double = carquet_avx512_minmax_double;
+        g_dispatch.copy_minmax_i32 = carquet_avx512_copy_minmax_i32;
+        g_dispatch.copy_minmax_i64 = carquet_avx512_copy_minmax_i64;
+        g_dispatch.copy_minmax_float = carquet_avx512_copy_minmax_float;
+        g_dispatch.copy_minmax_double = carquet_avx512_copy_minmax_double;
         g_dispatch.find_run_length_i32 = carquet_avx512_find_run_length_i32;
     }
 #endif
@@ -1484,6 +1607,23 @@ int64_t carquet_dispatch_expand_bits(void* dst, const void* src, int64_t ndense,
     }
     if (value_size == 8 && g_dispatch.expand_bits_64) {
         return g_dispatch.expand_bits_64((uint64_t*)dst, (const uint8_t*)src, ndense,
+                                         bm, at, n, consumed);
+    }
+    return 0;
+}
+
+int64_t carquet_dispatch_gather_bits(void* dst, const void* dict,
+                                     const uint32_t* idx, int64_t nidx,
+                                     const uint8_t* bm, int64_t at, int64_t n,
+                                     size_t value_size, int64_t* consumed) {
+    DISPATCH_ENSURE_INIT();
+    *consumed = 0;
+    if (value_size == 4 && g_dispatch.gather_bits_32) {
+        return g_dispatch.gather_bits_32((uint32_t*)dst, dict, idx, nidx,
+                                         bm, at, n, consumed);
+    }
+    if (value_size == 8 && g_dispatch.gather_bits_64) {
+        return g_dispatch.gather_bits_64((uint64_t*)dst, dict, idx, nidx,
                                          bm, at, n, consumed);
     }
     return 0;

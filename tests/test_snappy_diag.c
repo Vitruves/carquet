@@ -488,6 +488,22 @@ static int test_batch_reader_last_error(void) {
     return 0;
 }
 
+/* A 4-byte long literal length of 0xFFFFFFFF (+1 = 2^32) must not wrap to 0
+ * in uint32_t and bypass input/output bounds checks. */
+static int test_reason_literal_u32_wrap(void) {
+    /* uncompressed_len = 8, tag = 0xFC (4-byte literal len), len_minus_1 = 0xFFFFFFFF */
+    const uint8_t data[] = { 0x08, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF, 'a', 'b', 'c', 'd' };
+    uint8_t out[16] = {0};
+    size_t out_size = 0;
+    carquet_snappy_diag_t diag;
+    carquet_status_t st = carquet_snappy_decompress_diag(
+        data, sizeof(data), out, sizeof(out), &out_size, &diag);
+    assert(st == CARQUET_ERROR_INVALID_COMPRESSED_DATA);
+    assert(diag.reason == CARQUET_SNAPPY_ERR_LITERAL_INPUT);
+    TEST_PASS("snappy_diag/literal_u32_wrap");
+    return 0;
+}
+
 int main(void) {
     printf("=== Snappy diagnostics and page offset resolution ===\n");
 
@@ -496,6 +512,7 @@ int main(void) {
     if (test_reason_literal_len_trunc()) return 1;
     if (test_reason_literal_input()) return 1;
     if (test_reason_literal_output()) return 1;
+    if (test_reason_literal_u32_wrap()) return 1;
     if (test_reason_copy1_trunc()) return 1;
     if (test_reason_copy2_trunc()) return 1;
     if (test_reason_copy4_trunc()) return 1;

@@ -298,52 +298,60 @@ static int bit_width_for_count(uint32_t count) {
     return width > 0 ? width : 1;
 }
 
+static carquet_status_t build_fixed(carquet_physical_type_t type, size_t size,
+                                    const void* values, int64_t count,
+                                    size_t max_dict_bytes,
+                                    carquet_buffer_t* dict_output,
+                                    uint32_t* indices, uint32_t* num_entries,
+                                    bool* abandoned);
+
+static carquet_status_t dictionary_encode_fixed(
+    carquet_physical_type_t type,
+    size_t value_size,
+    const void* values,
+    int64_t count,
+    carquet_buffer_t* dict_output,
+    carquet_buffer_t* indices_output) {
+
+    if (count < 0 || (uint64_t)count > (uint64_t)(SIZE_MAX / sizeof(uint32_t))) {
+        return CARQUET_ERROR_INVALID_ARGUMENT;
+    }
+    if (count == 0) {
+        return carquet_buffer_append_byte(indices_output, 0);
+    }
+
+    uint32_t* indices = carquet_mem_malloc((size_t)count * sizeof(uint32_t));
+    if (!indices) {
+        return CARQUET_ERROR_OUT_OF_MEMORY;
+    }
+
+    size_t dict_base = dict_output->size;
+    uint32_t num_entries = 0;
+    bool abandoned = false;
+    carquet_status_t status = build_fixed(type, value_size, values, count, 0,
+                                          dict_output, indices, &num_entries,
+                                          &abandoned);
+    if (status == CARQUET_OK) {
+        int bit_width = bit_width_for_count(num_entries);
+        status = carquet_buffer_append_byte(indices_output, (uint8_t)bit_width);
+        if (status == CARQUET_OK) {
+            status = carquet_rle_encode_all(indices, count, bit_width, indices_output);
+        }
+    } else {
+        dict_output->size = dict_base;
+    }
+
+    carquet_mem_free(indices);
+    return status;
+}
+
 carquet_status_t carquet_dictionary_encode_int32(
     const int32_t* values,
     int64_t count,
     carquet_buffer_t* dict_output,
     carquet_buffer_t* indices_output) {
-
-    dict_builder_t builder;
-    carquet_status_t status = dict_builder_init(&builder, (size_t)count, sizeof(int32_t), false);
-    if (status != CARQUET_OK) {
-        return status;
-    }
-
-    /* Build dictionary - convert each value to little-endian for Parquet format */
-    for (int64_t i = 0; i < count; i++) {
-        uint8_t le_bytes[sizeof(int32_t)];
-        carquet_write_i32_le(le_bytes, values[i]);
-        status = dict_builder_add(&builder, le_bytes, sizeof(int32_t));
-        if (status != CARQUET_OK) {
-            dict_builder_destroy(&builder);
-            return status;
-        }
-    }
-
-    /* Copy dictionary */
-    status = carquet_buffer_append(dict_output, builder.dict_buffer.data, builder.dict_buffer.size);
-    if (status != CARQUET_OK) {
-        dict_builder_destroy(&builder);
-        return status;
-    }
-
-    /* Encode indices with RLE */
-    int bit_width = bit_width_for_count((uint32_t)builder.count);
-
-    /* Write bit width byte */
-    uint8_t bw = (uint8_t)bit_width;
-    status = carquet_buffer_append_byte(indices_output, bw);
-    if (status != CARQUET_OK) {
-        dict_builder_destroy(&builder);
-        return status;
-    }
-
-    /* RLE encode indices */
-    status = carquet_rle_encode_all(builder.indices, count, bit_width, indices_output);
-
-    dict_builder_destroy(&builder);
-    return status;
+    return dictionary_encode_fixed(CARQUET_PHYSICAL_INT32, sizeof(int32_t),
+                                   values, count, dict_output, indices_output);
 }
 
 carquet_status_t carquet_dictionary_encode_int64(
@@ -351,35 +359,8 @@ carquet_status_t carquet_dictionary_encode_int64(
     int64_t count,
     carquet_buffer_t* dict_output,
     carquet_buffer_t* indices_output) {
-
-    dict_builder_t builder;
-    carquet_status_t status = dict_builder_init(&builder, (size_t)count, sizeof(int64_t), false);
-    if (status != CARQUET_OK) {
-        return status;
-    }
-
-    /* Convert each value to little-endian for Parquet format */
-    for (int64_t i = 0; i < count; i++) {
-        uint8_t le_bytes[sizeof(int64_t)];
-        carquet_write_i64_le(le_bytes, values[i]);
-        status = dict_builder_add(&builder, le_bytes, sizeof(int64_t));
-        if (status != CARQUET_OK) {
-            dict_builder_destroy(&builder);
-            return status;
-        }
-    }
-
-    status = carquet_buffer_append(dict_output, builder.dict_buffer.data, builder.dict_buffer.size);
-    if (status == CARQUET_OK) {
-        int bit_width = bit_width_for_count((uint32_t)builder.count);
-        status = carquet_buffer_append_byte(indices_output, (uint8_t)bit_width);
-        if (status == CARQUET_OK) {
-            status = carquet_rle_encode_all(builder.indices, count, bit_width, indices_output);
-        }
-    }
-
-    dict_builder_destroy(&builder);
-    return status;
+    return dictionary_encode_fixed(CARQUET_PHYSICAL_INT64, sizeof(int64_t),
+                                   values, count, dict_output, indices_output);
 }
 
 carquet_status_t carquet_dictionary_encode_float(
@@ -387,35 +368,8 @@ carquet_status_t carquet_dictionary_encode_float(
     int64_t count,
     carquet_buffer_t* dict_output,
     carquet_buffer_t* indices_output) {
-
-    dict_builder_t builder;
-    carquet_status_t status = dict_builder_init(&builder, (size_t)count, sizeof(float), false);
-    if (status != CARQUET_OK) {
-        return status;
-    }
-
-    /* Convert each value to little-endian for Parquet format */
-    for (int64_t i = 0; i < count; i++) {
-        uint8_t le_bytes[sizeof(float)];
-        carquet_write_f32_le(le_bytes, values[i]);
-        status = dict_builder_add(&builder, le_bytes, sizeof(float));
-        if (status != CARQUET_OK) {
-            dict_builder_destroy(&builder);
-            return status;
-        }
-    }
-
-    status = carquet_buffer_append(dict_output, builder.dict_buffer.data, builder.dict_buffer.size);
-    if (status == CARQUET_OK) {
-        int bit_width = bit_width_for_count((uint32_t)builder.count);
-        status = carquet_buffer_append_byte(indices_output, (uint8_t)bit_width);
-        if (status == CARQUET_OK) {
-            status = carquet_rle_encode_all(builder.indices, count, bit_width, indices_output);
-        }
-    }
-
-    dict_builder_destroy(&builder);
-    return status;
+    return dictionary_encode_fixed(CARQUET_PHYSICAL_FLOAT, sizeof(float),
+                                   values, count, dict_output, indices_output);
 }
 
 carquet_status_t carquet_dictionary_encode_double(
@@ -423,35 +377,8 @@ carquet_status_t carquet_dictionary_encode_double(
     int64_t count,
     carquet_buffer_t* dict_output,
     carquet_buffer_t* indices_output) {
-
-    dict_builder_t builder;
-    carquet_status_t status = dict_builder_init(&builder, (size_t)count, sizeof(double), false);
-    if (status != CARQUET_OK) {
-        return status;
-    }
-
-    /* Convert each value to little-endian for Parquet format */
-    for (int64_t i = 0; i < count; i++) {
-        uint8_t le_bytes[sizeof(double)];
-        carquet_write_f64_le(le_bytes, values[i]);
-        status = dict_builder_add(&builder, le_bytes, sizeof(double));
-        if (status != CARQUET_OK) {
-            dict_builder_destroy(&builder);
-            return status;
-        }
-    }
-
-    status = carquet_buffer_append(dict_output, builder.dict_buffer.data, builder.dict_buffer.size);
-    if (status == CARQUET_OK) {
-        int bit_width = bit_width_for_count((uint32_t)builder.count);
-        status = carquet_buffer_append_byte(indices_output, (uint8_t)bit_width);
-        if (status == CARQUET_OK) {
-            status = carquet_rle_encode_all(builder.indices, count, bit_width, indices_output);
-        }
-    }
-
-    dict_builder_destroy(&builder);
-    return status;
+    return dictionary_encode_fixed(CARQUET_PHYSICAL_DOUBLE, sizeof(double),
+                                   values, count, dict_output, indices_output);
 }
 
 carquet_status_t carquet_dictionary_encode_byte_array(
@@ -689,6 +616,7 @@ static carquet_status_t build_fixed_word_from(size_t size, const uint8_t* src,
                 break;
             }
             if (fixed_word_table_full(n, mask + 1)) {
+                if (bits >= 30) { status = CARQUET_ERROR_ENCODE; break; }
                 unsigned nbits = bits + 1;
                 size_t nmask = ((size_t)1 << nbits) - 1;
                 uint32_t* nslots = carquet_mem_calloc(nmask + 1, sizeof(uint32_t));
@@ -727,6 +655,7 @@ extern void carquet_dispatch_minmax_i64(const int64_t* values, int64_t count,
  * integers, or over fewer integers than the chunk has values, go through a
  * direct table. */
 #define DIRECT_DICT_MIN_SPAN ((uint64_t)1 << 16)
+#define DIRECT_DICT_MAX_SPAN ((uint64_t)1 << 20)
 #define DIRECT_DICT_PREFIX 4096
 /* Values checked, then looked up, at a time: they stay in L1 in between. */
 #define DIRECT_DICT_BLOCK 2048
@@ -758,6 +687,7 @@ static carquet_status_t build_fixed_int(size_t size, const uint8_t* src,
                                         bool* abandoned) {
     uint64_t limit = (uint64_t)count > DIRECT_DICT_MIN_SPAN ? (uint64_t)count
                                                             : DIRECT_DICT_MIN_SPAN;
+    if (limit > DIRECT_DICT_MAX_SPAN) limit = DIRECT_DICT_MAX_SPAN;
     int64_t lo = 0, hi = 0;
     direct_dict_minmax(size, src, count < DIRECT_DICT_PREFIX ? count : DIRECT_DICT_PREFIX,
                        &lo, &hi);

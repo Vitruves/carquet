@@ -27,6 +27,9 @@ static int read_varint(const uint8_t* data, size_t size, size_t* pos, uint32_t* 
 
     while (p < size && shift < 32) {
         uint8_t byte = data[p++];
+        if (shift == 28 && (byte & 0xF0) != 0) {
+            return -1;  /* Overflow (> 32-bit varint) */
+        }
         result |= (uint32_t)(byte & 0x7F) << shift;
         if ((byte & 0x80) == 0) {
             *pos = p;
@@ -278,7 +281,23 @@ int64_t carquet_rle_decoder_skip(
             skipped += to_skip;
             dec->run_remaining -= to_skip;
         } else {
-            /* Need to actually advance through bit-packed data */
+            /* Fast skip whole 8-value bit-packed groups without unpacking. */
+            if (dec->bitpack_pos >= dec->bitpack_count && dec->bit_width > 0 &&
+                dec->pos < dec->size) {
+                int64_t want = to_skip;
+                if (want > dec->run_remaining) want = dec->run_remaining;
+                size_t groups = (size_t)(want / 8);
+                size_t avail = (dec->size - dec->pos) / (size_t)dec->bit_width;
+                if (groups > avail) groups = avail;
+                if (groups > 0) {
+                    int64_t bulk = (int64_t)(groups * 8);
+                    dec->pos += groups * (size_t)dec->bit_width;
+                    dec->run_remaining -= bulk;
+                    skipped += bulk;
+                    to_skip -= bulk;
+                }
+            }
+            /* Remainder (< 8 values or truncated tail) */
             while (to_skip > 0 && dec->run_remaining > 0) {
                 if (dec->bitpack_pos >= dec->bitpack_count) {
                     if (!fill_bitpack_buffer(dec)) {
@@ -615,12 +634,18 @@ int64_t carquet_rle_decode_levels(
         /* Read varint header inline */
         uint32_t header = 0;
         int shift = 0;
+        bool varint_ok = false;
         while (pos < input_size && shift < 32) {
             uint8_t byte = input[pos++];
+            if (shift == 28 && (byte & 0xF0) != 0) break;
             header |= (uint32_t)(byte & 0x7F) << shift;
-            if ((byte & 0x80) == 0) break;
+            if ((byte & 0x80) == 0) {
+                varint_ok = true;
+                break;
+            }
             shift += 7;
         }
+        if (!varint_ok) break;
 
         if ((header & 1) == 0) {
             /* RLE run: fill output with repeated value */
@@ -803,12 +828,18 @@ int64_t carquet_rle_decode_to_bitmap(
         if (header & 0x80) {
             header &= 0x7F;
             int shift = 7;
+            bool varint_ok = false;
             while (pos < input_size && shift < 32) {
                 uint8_t byte = input[pos++];
+                if (shift == 28 && (byte & 0xF0) != 0) break;
                 header |= (uint32_t)(byte & 0x7F) << shift;
-                if ((byte & 0x80) == 0) break;
+                if ((byte & 0x80) == 0) {
+                    varint_ok = true;
+                    break;
+                }
                 shift += 7;
             }
+            if (!varint_ok) break;
         }
         int64_t room = max_values - count;
         uint8_t* d = bitmap + (count >> 3);

@@ -51,9 +51,17 @@ static uint32_t crc32_zlib(uint32_t crc, const uint8_t* data, size_t length) {
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #define CRC32_TARGET
+#if _MSC_VER >= 1920
+#define CARQUET_CRC32_VPCLMUL 1
+#define CRC32_VPCLMUL_TARGET
+#endif
 #else
 #include <cpuid.h>
 #define CRC32_TARGET __attribute__((target("pclmul,sse4.1")))
+#if (defined(__GNUC__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 9)
+#define CARQUET_CRC32_VPCLMUL 1
+#define CRC32_VPCLMUL_TARGET __attribute__((target("avx512f,avx512vl,vpclmulqdq")))
+#endif
 #endif
 
 static int cpu_has_pclmul_sse41(void) {
@@ -67,6 +75,149 @@ static int cpu_has_pclmul_sse41(void) {
 #endif
     return ((ecx >> 1) & 1) && ((ecx >> 19) & 1);   /* PCLMULQDQ, SSE4.1 */
 }
+
+#if defined(CARQUET_CRC32_VPCLMUL)
+static int cpu_has_avx512_vpclmul(void) {
+    unsigned ecx1 = 0, ebx7 = 0, ecx7 = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    int info[4];
+    __cpuid(info, 0);
+    if (info[0] < 7) return 0;
+    __cpuid(info, 1);
+    ecx1 = (unsigned)info[2];
+    if (!((ecx1 >> 27) & 1) || !((ecx1 >> 28) & 1)) return 0;
+    uint64_t xcr0 = (uint64_t)_xgetbv(0);
+    if ((xcr0 & 0xE6u) != 0xE6u) return 0;
+    __cpuidex(info, 7, 0);
+    ebx7 = (unsigned)info[1];
+    ecx7 = (unsigned)info[2];
+#else
+    unsigned eax = 0, ebx = 0, edx = 0;
+    if (!__get_cpuid(0, &eax, &ebx, &ecx1, &edx) || eax < 7) return 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx1, &edx)) return 0;
+    if (!((ecx1 >> 27) & 1) || !((ecx1 >> 28) & 1)) return 0;
+    uint32_t xlo, xhi;
+    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    uint64_t xcr0 = ((uint64_t)xhi << 32) | xlo;
+    if ((xcr0 & 0xE6u) != 0xE6u) return 0;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx7, &ecx7, &edx)) return 0;
+#endif
+    /* AVX512F (ebx bit 16), AVX512VL (ebx bit 31), VPCLMULQDQ (ecx bit 10),
+     * plus PCLMULQDQ + SSE4.1 for the 128-bit tail reduction. */
+    return cpu_has_pclmul_sse41() &&
+           ((ebx7 >> 16) & 1) && ((ebx7 >> 31) & 1) && ((ecx7 >> 10) & 1);
+}
+
+/* 512-bit 4-way VPCLMULQDQ folding (256 bytes/iter). Requires len >= 256, multiple of 16. */
+CRC32_VPCLMUL_TARGET
+static uint32_t crc32_fold_vpclmul(const uint8_t* buf, size_t len, uint32_t crc) {
+    /* 256-byte (2048-bit) fold constants: x^(2048-32) and x^(2048+32) mod P, reflected<<1 */
+    const __m512i k256 = _mm512_broadcast_i32x4(_mm_set_epi64x(0x01322d1430LL, 0x011542778aLL));
+    /* 64-byte (512-bit) fold constants (same as k1k2 in 128-bit path) */
+    const __m512i k64  = _mm512_broadcast_i32x4(_mm_set_epi64x(0x01c6e41596LL, 0x0154442bd4LL));
+    const __m128i k3k4 = _mm_set_epi64x(0x00ccaa009eLL, 0x01751997d0LL);
+    const __m128i k5k0 = _mm_set_epi64x(0, 0x0163cd6124LL);
+    const __m128i poly = _mm_set_epi64x(0x01f7011641LL, 0x01db710641LL);
+
+    __m512i z0 = _mm512_loadu_si512((const void*)(buf + 0));
+    __m512i z1 = _mm512_loadu_si512((const void*)(buf + 64));
+    __m512i z2 = _mm512_loadu_si512((const void*)(buf + 128));
+    __m512i z3 = _mm512_loadu_si512((const void*)(buf + 192));
+    z0 = _mm512_xor_si512(z0, _mm512_zextsi128_si512(_mm_cvtsi32_si128((int)crc)));
+    buf += 256;
+    len -= 256;
+
+    /* Four 512-bit lanes folded 256 bytes at a time using vpternlogq (0x96 = a^b^c). */
+    while (len >= 256) {
+        __m512i lo0 = _mm512_clmulepi64_epi128(z0, k256, 0x00);
+        __m512i lo1 = _mm512_clmulepi64_epi128(z1, k256, 0x00);
+        __m512i lo2 = _mm512_clmulepi64_epi128(z2, k256, 0x00);
+        __m512i lo3 = _mm512_clmulepi64_epi128(z3, k256, 0x00);
+        __m512i hi0 = _mm512_clmulepi64_epi128(z0, k256, 0x11);
+        __m512i hi1 = _mm512_clmulepi64_epi128(z1, k256, 0x11);
+        __m512i hi2 = _mm512_clmulepi64_epi128(z2, k256, 0x11);
+        __m512i hi3 = _mm512_clmulepi64_epi128(z3, k256, 0x11);
+        __m512i d0  = _mm512_loadu_si512((const void*)(buf + 0));
+        __m512i d1  = _mm512_loadu_si512((const void*)(buf + 64));
+        __m512i d2  = _mm512_loadu_si512((const void*)(buf + 128));
+        __m512i d3  = _mm512_loadu_si512((const void*)(buf + 192));
+        z0 = _mm512_ternarylogic_epi64(lo0, hi0, d0, 0x96);
+        z1 = _mm512_ternarylogic_epi64(lo1, hi1, d1, 0x96);
+        z2 = _mm512_ternarylogic_epi64(lo2, hi2, d2, 0x96);
+        z3 = _mm512_ternarylogic_epi64(lo3, hi3, d3, 0x96);
+        buf += 256;
+        len -= 256;
+    }
+
+    /* Fold 4 ZMMs -> 1 ZMM (64 bytes per step) */
+    z0 = _mm512_ternarylogic_epi64(
+        _mm512_clmulepi64_epi128(z0, k64, 0x00),
+        _mm512_clmulepi64_epi128(z0, k64, 0x11), z1, 0x96);
+    z0 = _mm512_ternarylogic_epi64(
+        _mm512_clmulepi64_epi128(z0, k64, 0x00),
+        _mm512_clmulepi64_epi128(z0, k64, 0x11), z2, 0x96);
+    z0 = _mm512_ternarylogic_epi64(
+        _mm512_clmulepi64_epi128(z0, k64, 0x00),
+        _mm512_clmulepi64_epi128(z0, k64, 0x11), z3, 0x96);
+
+    /* Remaining 64-byte blocks */
+    while (len >= 64) {
+        __m512i d = _mm512_loadu_si512((const void*)buf);
+        z0 = _mm512_ternarylogic_epi64(
+            _mm512_clmulepi64_epi128(z0, k64, 0x00),
+            _mm512_clmulepi64_epi128(z0, k64, 0x11), d, 0x96);
+        buf += 64;
+        len -= 64;
+    }
+
+    /* Fold the 4 128-bit lanes of z0 into one 128-bit accumulator */
+    __m128i x1 = _mm512_castsi512_si128(z0);
+    __m128i x2 = _mm512_extracti32x4_epi32(z0, 1);
+    __m128i x3 = _mm512_extracti32x4_epi32(z0, 2);
+    __m128i x4 = _mm512_extracti32x4_epi32(z0, 3);
+    __m128i x0 = k3k4;
+    __m128i x5;
+    x5 = _mm_clmulepi64_si128(x1, x0, 0x00);
+    x1 = _mm_clmulepi64_si128(x1, x0, 0x11);
+    x1 = _mm_xor_si128(_mm_xor_si128(x1, x2), x5);
+    x5 = _mm_clmulepi64_si128(x1, x0, 0x00);
+    x1 = _mm_clmulepi64_si128(x1, x0, 0x11);
+    x1 = _mm_xor_si128(_mm_xor_si128(x1, x3), x5);
+    x5 = _mm_clmulepi64_si128(x1, x0, 0x00);
+    x1 = _mm_clmulepi64_si128(x1, x0, 0x11);
+    x1 = _mm_xor_si128(_mm_xor_si128(x1, x4), x5);
+
+    /* Remaining 16-byte blocks */
+    while (len >= 16) {
+        x2 = _mm_loadu_si128((const __m128i*)buf);
+        x5 = _mm_clmulepi64_si128(x1, x0, 0x00);
+        x1 = _mm_clmulepi64_si128(x1, x0, 0x11);
+        x1 = _mm_xor_si128(_mm_xor_si128(x1, x2), x5);
+        buf += 16;
+        len -= 16;
+    }
+
+    /* 128 -> 64 bits */
+    x2 = _mm_clmulepi64_si128(x1, x0, 0x10);
+    x3 = _mm_setr_epi32(~0, 0, ~0, 0);
+    x1 = _mm_srli_si128(x1, 8);
+    x1 = _mm_xor_si128(x1, x2);
+    x0 = k5k0;
+    x2 = _mm_srli_si128(x1, 4);
+    x1 = _mm_and_si128(x1, x3);
+    x1 = _mm_clmulepi64_si128(x1, x0, 0x00);
+    x1 = _mm_xor_si128(x1, x2);
+
+    /* Barrett reduction to 32 bits */
+    x0 = poly;
+    x2 = _mm_and_si128(x1, x3);
+    x2 = _mm_clmulepi64_si128(x2, x0, 0x10);
+    x2 = _mm_and_si128(x2, x3);
+    x2 = _mm_clmulepi64_si128(x2, x0, 0x00);
+    x1 = _mm_xor_si128(x1, x2);
+    return (uint32_t)_mm_extract_epi32(x1, 1);
+}
+#endif /* CARQUET_CRC32_VPCLMUL */
 
 /* CRC of `len` bytes (len >= 64, a multiple of 16), on the inverted register
  * as zlib keeps it internally (pass ~crc, get ~crc back). */
@@ -207,28 +358,61 @@ static uint32_t crc32_armv8(uint32_t crc, const uint8_t* p, size_t n) {
  * Dispatch
  * ============================================================================ */
 
-/* 0 = not checked yet, 1 = zlib, 2 = PCLMUL, 3 = ARMv8. Threads checking at
- * the same time store the same value. */
+/* 0 = not checked yet, 1 = zlib, 2 = PCLMUL, 3 = ARMv8, 4 = AVX512+VPCLMUL.
+ * Threads checking at the same time store the same value using atomics to
+ * avoid C11 data races. */
+#if defined(_MSC_VER) && !defined(__clang__)
+static volatile long g_crc32_impl;
+static int crc32_load_impl(void) {
+    return (int)_InterlockedCompareExchange(&g_crc32_impl, 0, 0);
+}
+static void crc32_store_impl(int v) {
+    _InterlockedExchange(&g_crc32_impl, (long)v);
+}
+#elif defined(__GNUC__) || defined(__clang__)
+static int g_crc32_impl;
+static int crc32_load_impl(void) {
+    return __atomic_load_n(&g_crc32_impl, __ATOMIC_RELAXED);
+}
+static void crc32_store_impl(int v) {
+    __atomic_store_n(&g_crc32_impl, v, __ATOMIC_RELAXED);
+}
+#else
 static volatile int g_crc32_impl;
+static int crc32_load_impl(void) { return g_crc32_impl; }
+static void crc32_store_impl(int v) { g_crc32_impl = v; }
+#endif
 
 static int crc32_impl(void) {
-    int impl = g_crc32_impl;
+    int impl = crc32_load_impl();
     if (impl == 0) {
         impl = 1;
 #if defined(CARQUET_CRC32_PCLMUL)
+#if defined(CARQUET_CRC32_VPCLMUL)
+        if (cpu_has_avx512_vpclmul()) impl = 4;
+        else
+#endif
         if (cpu_has_pclmul_sse41()) impl = 2;
 #elif defined(CARQUET_CRC32_ARMV8)
         if (cpu_has_armv8_crc()) impl = 3;
 #endif
-        g_crc32_impl = impl;
+        crc32_store_impl(impl);
     }
     return impl;
 }
 
 uint32_t carquet_crc32_update(uint32_t crc, const uint8_t* data, size_t length) {
     int impl = crc32_impl();
+#if defined(CARQUET_CRC32_VPCLMUL)
+    if (impl == 4 && length >= 256) {
+        size_t chunk = length & ~(size_t)15;
+        crc = ~crc32_fold_vpclmul(data, chunk, ~crc);
+        data += chunk;
+        length -= chunk;
+    }
+#endif
 #if defined(CARQUET_CRC32_PCLMUL)
-    if (impl == 2 && length >= 64) {
+    if ((impl == 2 || impl == 4) && length >= 64) {
         size_t chunk = length & ~(size_t)15;
         crc = ~crc32_fold_pclmul(data, chunk, ~crc);
         data += chunk;

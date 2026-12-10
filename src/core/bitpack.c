@@ -292,34 +292,53 @@ size_t carquet_bitunpack_32(const uint8_t* input, size_t count,
  */
 
 void carquet_bitpack8_32(const uint32_t* values, int bit_width, uint8_t* output) {
-    if (bit_width == 0) {
+    if (bit_width <= 0 || bit_width > 32) {
         return;
     }
 
-    if (bit_width == 8) {
-        for (int i = 0; i < 8; i++) {
-            output[i] = (uint8_t)values[i];
+    if (bit_width <= 8) {
+        uint64_t mask = (1ULL << bit_width) - 1;
+        uint64_t acc =
+            ((uint64_t)(values[0] & mask)) |
+            ((uint64_t)(values[1] & mask) << (1 * bit_width)) |
+            ((uint64_t)(values[2] & mask) << (2 * bit_width)) |
+            ((uint64_t)(values[3] & mask) << (3 * bit_width)) |
+            ((uint64_t)(values[4] & mask) << (4 * bit_width)) |
+            ((uint64_t)(values[5] & mask) << (5 * bit_width)) |
+            ((uint64_t)(values[6] & mask) << (6 * bit_width)) |
+            ((uint64_t)(values[7] & mask) << (7 * bit_width));
+        for (int b = 0; b < bit_width; b++) {
+            output[b] = (uint8_t)(acc >> (b * 8));
         }
         return;
     }
 
-    /* General packing (1-32 bits, excluding the 8-bit fast path above).
-     *
-     * A group of 8 values spans exactly 8*bit_width bits == bit_width bytes,
-     * always a whole number of bytes. Stream the values through a 64-bit
-     * accumulator, flushing whole bytes as they fill. This is a single pass
-     * with no per-value inner byte loop and no separate output zeroing memset
-     * (each output byte is written exactly once, fully), which the old
-     * bit-at-a-time form required. The 64-bit mask keeps bit_width == 32
-     * well-defined; the accumulator holds at most 7 carried bits + 32 new bits
-     * = 39 bits before each flush, so no overflow. */
+    if (bit_width == 16) {
+        for (int i = 0; i < 8; i++) {
+            uint32_t v = values[i];
+            output[i * 2] = (uint8_t)v;
+            output[i * 2 + 1] = (uint8_t)(v >> 8);
+        }
+        return;
+    }
+
+    if (bit_width == 32) {
+        for (int i = 0; i < 8; i++) {
+            uint32_t v = values[i];
+            output[i * 4] = (uint8_t)v;
+            output[i * 4 + 1] = (uint8_t)(v >> 8);
+            output[i * 4 + 2] = (uint8_t)(v >> 16);
+            output[i * 4 + 3] = (uint8_t)(v >> 24);
+        }
+        return;
+    }
+
+    /* General packing (9-31 bits, excluding 16) via 64-bit accumulator */
     uint64_t mask = (1ULL << bit_width) - 1;
     uint64_t acc = 0;
     int acc_bits = 0;
     int out_pos = 0;
 
-    /* Flush 32 bits at a time (the accumulator holds at most 31 carried +
-     * 32 new bits): one store per 32 output bits instead of one per byte. */
     for (int i = 0; i < 8; i++) {
         acc |= (uint64_t)(values[i] & mask) << acc_bits;
         acc_bits += bit_width;
@@ -334,7 +353,6 @@ void carquet_bitpack8_32(const uint32_t* values, int bit_width, uint8_t* output)
             acc_bits -= 32;
         }
     }
-    /* 8*bit_width is a multiple of 8: whole bytes remain. */
     while (acc_bits > 0) {
         output[out_pos++] = (uint8_t)acc;
         acc >>= 8;
@@ -517,6 +535,10 @@ static void flush_buffer(carquet_bit_writer_t* writer) {
 }
 
 void carquet_bit_writer_write_bit(carquet_bit_writer_t* writer, int bit) {
+    if (writer->buffer_bits >= 64) {
+        flush_buffer(writer);
+        if (writer->buffer_bits >= 64) return;  /* output full */
+    }
     writer->buffer |= (uint64_t)(bit & 1) << writer->buffer_bits;
     writer->buffer_bits++;
 
@@ -527,7 +549,7 @@ void carquet_bit_writer_write_bit(carquet_bit_writer_t* writer, int bit) {
 
 void carquet_bit_writer_write_bits(carquet_bit_writer_t* writer,
                                     uint32_t value, int num_bits) {
-    if (num_bits == 0) return;
+    if (num_bits <= 0) return;
     if (num_bits > 32) num_bits = 32;
 
     /* Make room first: appending to an accumulator that already holds more
@@ -548,7 +570,7 @@ void carquet_bit_writer_write_bits(carquet_bit_writer_t* writer,
 
 void carquet_bit_writer_write_bits64(carquet_bit_writer_t* writer,
                                       uint64_t value, int num_bits) {
-    if (num_bits == 0) return;
+    if (num_bits <= 0) return;
     if (num_bits > 64) num_bits = 64;
 
     if (num_bits <= 32) {

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(carquet VERSION 0.9.0 LANGUAGES C)
+project(carquet VERSION 0.9.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -574,7 +574,7 @@ if(CARQUET_ARCH_X86)
     # Auto-detect: disable AVX-512 if compiler lacks _mm512_set_epi8 (GCC < 9)
     if(CARQUET_ENABLE_AVX512 AND CARQUET_ISA_FLAGS_GNU)
         include(CheckCSourceCompiles)
-        set(CMAKE_REQUIRED_FLAGS "-mavx512f -mavx512bw -mavx512vl")
+        set(CMAKE_REQUIRED_FLAGS "-mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512cd")
         check_c_source_compiles("
             #include <immintrin.h>
             int main(void) {
@@ -635,7 +635,7 @@ if(CARQUET_ARCH_X86)
         list(APPEND CARQUET_SIMD_X86_SOURCES src/simd/x86/avx512_ops.c)
         if(CARQUET_ISA_FLAGS_GNU)
             set_source_files_properties(src/simd/x86/avx512_ops.c PROPERTIES
-                COMPILE_FLAGS "-mavx512f -mavx512bw -mavx512vl ${CARQUET_NO_LTO_FLAG}")
+                COMPILE_FLAGS "-mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512cd -mbmi2 -mpopcnt ${CARQUET_NO_LTO_FLAG}")
         elseif(CARQUET_COMPILER_MSVC)
             set_source_files_properties(src/simd/x86/avx512_ops.c PROPERTIES
                 COMPILE_FLAGS "/arch:AVX512")
@@ -1042,49 +1042,260 @@ if(CARQUET_BUILD_BENCHMARKS)
         if(CMAKE_CXX_COMPILER)
             enable_language(CXX)
 
-            if(CARQUET_ARROW_CPP_ROOT)
-                find_package(Arrow CONFIG QUIET PATHS ${CARQUET_ARROW_CPP_ROOT})
-                find_package(Parquet CONFIG QUIET PATHS ${CARQUET_ARROW_CPP_ROOT})
+            # Invalidate cached discovery if CARQUET_ARROW_CPP_ROOT changed or a
+            # previously discovered directory disappeared.
+            if(NOT DEFINED _CARQUET_LAST_ARROW_CPP_ROOT)
+                set(_CARQUET_LAST_ARROW_CPP_ROOT "" CACHE INTERNAL "")
+            endif()
+            if(NOT "${CARQUET_ARROW_CPP_ROOT}" STREQUAL "${_CARQUET_LAST_ARROW_CPP_ROOT}")
+                unset(Arrow_DIR CACHE)
+                unset(Parquet_DIR CACHE)
+                unset(_CARQUET_PARQUET_CONFIG_DIR CACHE)
+                unset(__pkg_config_checked_CARQUET_ARROW_PC CACHE)
+                set(_CARQUET_LAST_ARROW_CPP_ROOT "${CARQUET_ARROW_CPP_ROOT}" CACHE INTERNAL "")
+            endif()
+            if(_CARQUET_PARQUET_CONFIG_DIR AND NOT EXISTS "${_CARQUET_PARQUET_CONFIG_DIR}")
+                unset(_CARQUET_PARQUET_CONFIG_DIR CACHE)
+            endif()
+            if(Arrow_DIR AND NOT EXISTS "${Arrow_DIR}")
+                unset(Arrow_DIR CACHE)
+            endif()
+            if(Parquet_DIR AND NOT EXISTS "${Parquet_DIR}")
+                unset(Parquet_DIR CACHE)
             endif()
 
-            if(NOT Arrow_FOUND)
-                find_package(Arrow CONFIG QUIET)
-            endif()
-            if(NOT Parquet_FOUND)
-                find_package(Parquet CONFIG QUIET)
+            # 1. Explicit install prefixes (CMake option or env vars)
+            set(_carquet_arrow_explicit_roots "")
+            foreach(_root
+                "${CARQUET_ARROW_CPP_ROOT}"
+                "$ENV{CARQUET_ARROW_CPP_ROOT}"
+                "$ENV{ARROW_ROOT}"
+                "$ENV{ARROW_HOME}"
+            )
+                if(_root AND EXISTS "${_root}")
+                    list(APPEND _carquet_arrow_explicit_roots "${_root}")
+                    if(EXISTS "${_root}/Library")
+                        list(APPEND _carquet_arrow_explicit_roots "${_root}/Library")
+                    endif()
+                endif()
+            endforeach()
+            if(_carquet_arrow_explicit_roots)
+                list(REMOVE_DUPLICATES _carquet_arrow_explicit_roots)
             endif()
 
-            set(CARQUET_ARROW_TARGET "")
-            set(CARQUET_PARQUET_TARGET "")
-            if(TARGET Arrow::arrow_shared)
-                set(CARQUET_ARROW_TARGET Arrow::arrow_shared)
-            elseif(TARGET Arrow::arrow_static)
-                set(CARQUET_ARROW_TARGET Arrow::arrow_static)
+            # 2. Common package-manager and custom prefixes (Homebrew, Conda,
+            #    MacPorts, ~/.local, /opt/arrow)
+            set(_carquet_arrow_auto_hints "")
+            if(DEFINED ENV{CONDA_PREFIX} AND NOT "$ENV{CONDA_PREFIX}" STREQUAL ""
+               AND EXISTS "$ENV{CONDA_PREFIX}")
+                list(APPEND _carquet_arrow_auto_hints "$ENV{CONDA_PREFIX}")
+                if(EXISTS "$ENV{CONDA_PREFIX}/Library")
+                    list(APPEND _carquet_arrow_auto_hints "$ENV{CONDA_PREFIX}/Library")
+                endif()
             endif()
-            if(TARGET Parquet::parquet_shared)
-                set(CARQUET_PARQUET_TARGET Parquet::parquet_shared)
-            elseif(TARGET Parquet::parquet_static)
-                set(CARQUET_PARQUET_TARGET Parquet::parquet_static)
-            endif()
-
-            if(CARQUET_ARROW_TARGET AND CARQUET_PARQUET_TARGET)
-                add_executable(benchmark_arrow_cpp benchmark/benchmark_arrow_cpp.cpp)
-                target_link_libraries(benchmark_arrow_cpp PRIVATE
-                    ${CARQUET_PARQUET_TARGET}
-                    ${CARQUET_ARROW_TARGET}
+            find_program(_CARQUET_BREW_EXE brew
+                HINTS /opt/homebrew/bin /usr/local/bin /home/linuxbrew/.linuxbrew/bin)
+            if(_CARQUET_BREW_EXE)
+                execute_process(
+                    COMMAND "${_CARQUET_BREW_EXE}" --prefix apache-arrow
+                    OUTPUT_VARIABLE _carquet_brew_arrow_prefix
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET
+                    RESULT_VARIABLE _carquet_brew_arrow_rc
                 )
+                if(_carquet_brew_arrow_rc EQUAL 0 AND _carquet_brew_arrow_prefix
+                   AND EXISTS "${_carquet_brew_arrow_prefix}")
+                    list(APPEND _carquet_arrow_auto_hints "${_carquet_brew_arrow_prefix}")
+                endif()
+            endif()
+            if(DEFINED ENV{HOMEBREW_PREFIX} AND NOT "$ENV{HOMEBREW_PREFIX}" STREQUAL "")
+                foreach(_brew_dir
+                    "$ENV{HOMEBREW_PREFIX}/opt/apache-arrow"
+                    "$ENV{HOMEBREW_PREFIX}"
+                )
+                    if(EXISTS "${_brew_dir}")
+                        list(APPEND _carquet_arrow_auto_hints "${_brew_dir}")
+                    endif()
+                endforeach()
+            endif()
+            foreach(_hint
+                "/opt/homebrew/opt/apache-arrow"
+                "/opt/homebrew"
+                "/usr/local/opt/apache-arrow"
+                "/home/linuxbrew/.linuxbrew/opt/apache-arrow"
+                "/home/linuxbrew/.linuxbrew"
+                "/opt/local"
+                "/opt/arrow"
+            )
+                if(EXISTS "${_hint}")
+                    list(APPEND _carquet_arrow_auto_hints "${_hint}")
+                endif()
+            endforeach()
+            if(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL ""
+               AND EXISTS "$ENV{HOME}/.local")
+                list(APPEND _carquet_arrow_auto_hints "$ENV{HOME}/.local")
+            endif()
+            if(_carquet_arrow_auto_hints)
+                list(REMOVE_DUPLICATES _carquet_arrow_auto_hints)
+            endif()
+
+            # 3. Locate ParquetConfig.cmake first so Arrow is resolved from the
+            #    same installation prefix. This avoids mixing e.g. system
+            #    libarrow-dev (without libparquet-dev) with a Homebrew or custom
+            #    Arrow+Parquet install of a different ABI version.
+            set(_carquet_parquet_suffixes
+                lib/cmake/Parquet
+                lib64/cmake/Parquet
+                share/parquet
+                share/cmake/Parquet
+                cmake/Parquet
+                Library/lib/cmake/Parquet
+                Library/share/parquet
+            )
+            if(CMAKE_LIBRARY_ARCHITECTURE)
+                list(PREPEND _carquet_parquet_suffixes
+                    "lib/${CMAKE_LIBRARY_ARCHITECTURE}/cmake/Parquet")
+            endif()
+
+            if(_carquet_arrow_explicit_roots)
+                find_path(_CARQUET_PARQUET_CONFIG_DIR
+                    NAMES ParquetConfig.cmake parquet-config.cmake
+                    PATHS ${_carquet_arrow_explicit_roots}
+                    PATH_SUFFIXES ${_carquet_parquet_suffixes}
+                    NO_DEFAULT_PATH
+                )
+            endif()
+            if(NOT _CARQUET_PARQUET_CONFIG_DIR)
+                find_path(_CARQUET_PARQUET_CONFIG_DIR
+                    NAMES ParquetConfig.cmake parquet-config.cmake
+                    PATHS ${_carquet_arrow_auto_hints}
+                    PATH_SUFFIXES ${_carquet_parquet_suffixes}
+                )
+            endif()
+
+            if(_CARQUET_PARQUET_CONFIG_DIR)
+                get_filename_component(_carquet_parquet_cmake_parent
+                    "${_CARQUET_PARQUET_CONFIG_DIR}" DIRECTORY)
+                find_package(Arrow CONFIG QUIET
+                    PATHS "${_carquet_parquet_cmake_parent}/Arrow"
+                          "${_carquet_parquet_cmake_parent}/arrow"
+                          "${_carquet_parquet_cmake_parent}"
+                    NO_DEFAULT_PATH
+                )
+                find_package(Parquet CONFIG QUIET
+                    PATHS "${_CARQUET_PARQUET_CONFIG_DIR}"
+                    NO_DEFAULT_PATH
+                )
+            endif()
+
+            # Fallback to generic CMake config discovery (e.g. vcpkg / custom layouts)
+            if(NOT Arrow_FOUND OR NOT Parquet_FOUND)
+                if(_carquet_arrow_explicit_roots)
+                    if(NOT Arrow_FOUND)
+                        find_package(Arrow CONFIG QUIET PATHS ${_carquet_arrow_explicit_roots})
+                    endif()
+                    if(NOT Parquet_FOUND)
+                        find_package(Parquet CONFIG QUIET PATHS ${_carquet_arrow_explicit_roots})
+                    endif()
+                endif()
+                if(NOT Arrow_FOUND)
+                    find_package(Arrow CONFIG QUIET PATHS ${_carquet_arrow_auto_hints})
+                endif()
+                if(NOT Parquet_FOUND)
+                    find_package(Parquet CONFIG QUIET PATHS ${_carquet_arrow_auto_hints})
+                endif()
+            endif()
+
+            if(Arrow_FOUND AND Parquet_FOUND
+               AND DEFINED ARROW_SO_VERSION AND DEFINED PARQUET_SO_VERSION
+               AND NOT "${ARROW_SO_VERSION}" STREQUAL "${PARQUET_SO_VERSION}")
+                message(WARNING
+                    "Ignoring mismatched Arrow (${ARROW_VERSION} at ${Arrow_DIR}) and "
+                    "Parquet (${PARQUET_VERSION} at ${Parquet_DIR}) CMake configs")
+                set(Arrow_FOUND FALSE)
+                set(Parquet_FOUND FALSE)
+            endif()
+
+            set(_carquet_arrow_link_targets "")
+            set(_carquet_arrow_desc "")
+            set(_carquet_arrow_rpath_dirs "")
+            if(Arrow_FOUND AND Parquet_FOUND)
+                set(CARQUET_ARROW_TARGET "")
+                set(CARQUET_PARQUET_TARGET "")
+                if(TARGET Arrow::arrow_shared)
+                    set(CARQUET_ARROW_TARGET Arrow::arrow_shared)
+                elseif(TARGET Arrow::arrow_static)
+                    set(CARQUET_ARROW_TARGET Arrow::arrow_static)
+                endif()
+                if(TARGET Parquet::parquet_shared)
+                    set(CARQUET_PARQUET_TARGET Parquet::parquet_shared)
+                elseif(TARGET Parquet::parquet_static)
+                    set(CARQUET_PARQUET_TARGET Parquet::parquet_static)
+                endif()
+                if(CARQUET_ARROW_TARGET AND CARQUET_PARQUET_TARGET)
+                    set(_carquet_arrow_link_targets
+                        ${CARQUET_PARQUET_TARGET}
+                        ${CARQUET_ARROW_TARGET})
+                    set(_carquet_arrow_desc
+                        "CMake config, version ${PARQUET_VERSION}, ${Parquet_DIR}")
+                endif()
+            endif()
+
+            # 4. pkg-config fallback (covers installs without CMake configs or
+            #    where ArrowConfig.cmake fails on optional static-link deps)
+            if(NOT _carquet_arrow_link_targets)
+                find_package(PkgConfig QUIET)
+                if(PkgConfig_FOUND)
+                    set(_carquet_saved_prefix_path "${CMAKE_PREFIX_PATH}")
+                    if(_carquet_arrow_explicit_roots)
+                        list(PREPEND CMAKE_PREFIX_PATH ${_carquet_arrow_explicit_roots})
+                    endif()
+                    if(_carquet_arrow_auto_hints)
+                        list(APPEND CMAKE_PREFIX_PATH ${_carquet_arrow_auto_hints})
+                    endif()
+                    pkg_check_modules(CARQUET_ARROW_PC QUIET IMPORTED_TARGET parquet arrow)
+                    set(CMAKE_PREFIX_PATH "${_carquet_saved_prefix_path}")
+                    if(CARQUET_ARROW_PC_FOUND)
+                        if(CARQUET_ARROW_PC_parquet_VERSION AND CARQUET_ARROW_PC_arrow_VERSION
+                           AND NOT "${CARQUET_ARROW_PC_parquet_VERSION}" STREQUAL "${CARQUET_ARROW_PC_arrow_VERSION}")
+                            message(WARNING
+                                "Ignoring mismatched pkg-config parquet (${CARQUET_ARROW_PC_parquet_VERSION}) "
+                                "and arrow (${CARQUET_ARROW_PC_arrow_VERSION})")
+                        else()
+                            set(_carquet_arrow_link_targets PkgConfig::CARQUET_ARROW_PC)
+                            set(_carquet_arrow_desc
+                                "pkg-config, version ${CARQUET_ARROW_PC_parquet_VERSION}")
+                            if(CARQUET_ARROW_PC_LIBRARY_DIRS)
+                                set(_carquet_arrow_rpath_dirs "${CARQUET_ARROW_PC_LIBRARY_DIRS}")
+                            endif()
+                        endif()
+                    else()
+                        # Allow re-checking on the next configure if Arrow is installed later.
+                        unset(__pkg_config_checked_CARQUET_ARROW_PC CACHE)
+                    endif()
+                endif()
+            endif()
+
+            if(_carquet_arrow_link_targets)
+                message(STATUS "Found Arrow/Parquet C++ (${_carquet_arrow_desc}) — building benchmark_arrow_cpp")
+                add_executable(benchmark_arrow_cpp benchmark/benchmark_arrow_cpp.cpp)
+                target_link_libraries(benchmark_arrow_cpp PRIVATE ${_carquet_arrow_link_targets})
                 set_target_properties(benchmark_arrow_cpp PROPERTIES
                     CXX_STANDARD 20
                     CXX_STANDARD_REQUIRED YES
                 )
+                if(_carquet_arrow_rpath_dirs AND UNIX)
+                    set_property(TARGET benchmark_arrow_cpp APPEND PROPERTY
+                        BUILD_RPATH "${_carquet_arrow_rpath_dirs}")
+                endif()
                 if(CARQUET_COMPILER_GCC_LIKE OR CARQUET_COMPILER_CLANG_CL)
                     target_compile_options(benchmark_arrow_cpp PRIVATE -Wno-unused-result)
                 endif()
             else()
                 message(STATUS
                     "Skipping benchmark_arrow_cpp: Arrow/Parquet C++ libraries were not found. "
-                    "Install system packages or configure -DCARQUET_ARROW_CPP_ROOT=/path/to/prefix. "
-                    "The benchmark remains fully opt-in to keep normal builds lean.")
+                    "Install system packages (e.g. apt: libarrow-dev libparquet-dev, brew: apache-arrow) "
+                    "or configure -DCARQUET_ARROW_CPP_ROOT=/path/to/prefix (make benchmark ARROW_ROOT=/path).")
             endif()
         else()
             message(STATUS

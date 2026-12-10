@@ -480,6 +480,49 @@ static int test_statistics_empty_min_value_presence(void) {
     return 0;
 }
 
+static int test_thrift_hardening_regressions(void) {
+    /* 1. 10th varint byte > 1 overflows 64 bits and must be rejected. */
+    const uint8_t bad_varint[10] = {
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02
+    };
+    thrift_decoder_t dec;
+    thrift_decoder_init(&dec, bad_varint, sizeof(bad_varint));
+    (void)thrift_read_varint(&dec);
+    assert(thrift_decoder_has_error(&dec));
+
+    /* 2. 64-bit binary length (0x100000004) must not truncate to int32_t 4. */
+    carquet_buffer_t buf;
+    carquet_buffer_init(&buf);
+    thrift_encoder_t enc;
+    thrift_encoder_init(&enc, &buf);
+    thrift_write_varint(&enc, 0x100000004ULL);
+    const uint8_t pad[8] = {0};
+    assert(carquet_buffer_append(&buf, pad, sizeof(pad)) == CARQUET_OK);
+
+    thrift_decoder_init(&dec, carquet_buffer_data_const(&buf), carquet_buffer_size(&buf));
+    int32_t blen = -1;
+    const uint8_t* bptr = thrift_read_binary(&dec, &blen);
+    assert(bptr == NULL && blen == 0 && thrift_decoder_has_error(&dec));
+    carquet_buffer_destroy(&buf);
+
+    /* 3. thrift_skip on truncated BYTE / DOUBLE / UUID must report TRUNCATED. */
+    const uint8_t short_buf[4] = {1, 2, 3, 4};
+    thrift_decoder_init(&dec, short_buf, 0);
+    thrift_skip(&dec, THRIFT_TYPE_BYTE);
+    assert(dec.status == CARQUET_ERROR_THRIFT_TRUNCATED);
+
+    thrift_decoder_init(&dec, short_buf, sizeof(short_buf));
+    thrift_skip(&dec, THRIFT_TYPE_DOUBLE);
+    assert(dec.status == CARQUET_ERROR_THRIFT_TRUNCATED);
+
+    thrift_decoder_init(&dec, short_buf, sizeof(short_buf));
+    thrift_skip(&dec, THRIFT_TYPE_UUID);
+    assert(dec.status == CARQUET_ERROR_THRIFT_TRUNCATED);
+
+    TEST_PASS("thrift_hardening_regressions");
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
 
@@ -491,6 +534,7 @@ int main(void) {
     failures += test_thrift_list();
     failures += test_logical_type_converted_type_compat();
     failures += test_statistics_empty_min_value_presence();
+    failures += test_thrift_hardening_regressions();
 
     printf("\n");
     if (failures == 0) {

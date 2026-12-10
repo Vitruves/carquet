@@ -463,10 +463,11 @@ static void in_value_at(const column_type_info_t* ti,
                         int32_t i,
                         const uint8_t** out_ptr, int32_t* out_len) {
     if (ti->physical_type == CARQUET_PHYSICAL_BYTE_ARRAY) {
+        static const uint8_t empty_byte = 0;
         const carquet_byte_array_t* arr =
             (const carquet_byte_array_t*)clause->values;
-        *out_ptr = arr[i].data;
         *out_len = arr[i].length;
+        *out_ptr = (arr[i].length == 0 && !arr[i].data) ? &empty_byte : arr[i].data;
         return;
     }
     if (ti->physical_type == CARQUET_PHYSICAL_FIXED_LEN_BYTE_ARRAY) {

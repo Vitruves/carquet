@@ -1074,7 +1074,7 @@ void carquet_column_reader_free(carquet_column_reader_t* reader) {
     carquet_mem_pool_give(reader->page_buffer, reader->page_buffer_capacity);
     carquet_column_clear_retained_pages(reader);
     if (reader->dictionary_ownership == CARQUET_DATA_OWNED) {
-        carquet_mem_free(reader->dictionary_data);
+        carquet_mem_pool_give(reader->dictionary_data, reader->dictionary_capacity);
     }
     carquet_mem_free(reader->dictionary_offsets);
 
@@ -1111,17 +1111,47 @@ void carquet_column_reader_rebind(
     col_reader->column_index = column_index;
     col_reader->preserve_dictionary = false;
 
+    /* Reset per-row-group reading/dictionary state before any early return so
+     * a failed or empty rebind never leaves stale data from a prior row group. */
+    col_reader->values_remaining = 0;
+    col_reader->data_start_offset = 0;
+    col_reader->current_page = 0;
+    col_reader->page_loaded = false;
+    col_reader->page_num_values = 0;
+    col_reader->page_values_read = 0;
+    col_reader->page_header_size = 0;
+    col_reader->page_compressed_size = 0;
+
+    if (col_reader->has_dictionary) {
+        if (col_reader->dictionary_ownership == CARQUET_DATA_OWNED) {
+            carquet_mem_pool_give(col_reader->dictionary_data, col_reader->dictionary_capacity);
+        }
+        carquet_mem_free(col_reader->dictionary_offsets);
+        col_reader->dictionary_data = NULL;
+        col_reader->dictionary_offsets = NULL;
+        col_reader->dictionary_size = 0;
+        col_reader->dictionary_capacity = 0;
+        col_reader->dictionary_count = 0;
+        col_reader->dictionary_ownership = CARQUET_DATA_OWNED;
+        col_reader->has_dictionary = false;
+    }
+
+    col_reader->decoded_values = col_reader->owned_values;
+    col_reader->decoded_ownership = CARQUET_DATA_OWNED;
+    col_reader->dense_indices = false;
+    carquet_column_clear_retained_pages(col_reader);
+    col_reader->dense_cursor_pos = -1;
+    col_reader->dense_cursor_val = 0;
+
     if (!rg->columns || column_index >= rg->num_columns) {
         col_reader->chunk = NULL;
         col_reader->col_meta = NULL;
-        col_reader->values_remaining = 0;
         return;
     }
 
     col_reader->chunk = &rg->columns[column_index];
     if (!col_reader->chunk->has_metadata) {
         col_reader->col_meta = NULL;
-        col_reader->values_remaining = 0;
         return;
     }
     col_reader->col_meta = &col_reader->chunk->metadata;
@@ -1137,45 +1167,18 @@ void carquet_column_reader_rebind(
      * understand materialized physical values, not the 4-byte preserved index
      * stream. Leaving it on would make that path read 16-byte carquet_byte_array_t
      * structs out of a buffer holding uint32_t indices — wild pointers and an
-     * out-of-bounds read on export. */
+     * out-of-bounds read on export.
+     *
+     * Legacy writers sometimes emit dictionary_page_offset == 0 (offset 0 is
+     * the "PAR1" magic); match chunk_has_dictionary_offset() by requiring > 0. */
     col_reader->preserve_dictionary =
-        preserve_dictionaries && col_reader->col_meta->has_dictionary_page_offset &&
+        preserve_dictionaries &&
+        col_reader->col_meta->has_dictionary_page_offset &&
+        col_reader->col_meta->dictionary_page_offset > 0 &&
         col_reader->max_rep_level == 0;
 
-    /* Reset reading state */
     col_reader->values_remaining = col_reader->col_meta->num_values;
     col_reader->data_start_offset = col_reader->col_meta->data_page_offset;
-    col_reader->current_page = 0;
-    col_reader->page_loaded = false;
-    col_reader->page_num_values = 0;
-    col_reader->page_values_read = 0;
-    col_reader->page_header_size = 0;
-    col_reader->page_compressed_size = 0;
-
-    /* Dictionary may differ between row groups - must reload */
-    if (col_reader->has_dictionary) {
-        if (col_reader->dictionary_ownership == CARQUET_DATA_OWNED) {
-            carquet_mem_free(col_reader->dictionary_data);
-        }
-        carquet_mem_free(col_reader->dictionary_offsets);
-        col_reader->dictionary_data = NULL;
-        col_reader->dictionary_offsets = NULL;
-        col_reader->dictionary_size = 0;
-        col_reader->dictionary_count = 0;
-        col_reader->dictionary_ownership = CARQUET_DATA_OWNED;
-        col_reader->has_dictionary = false;
-    }
-
-    /* Drop a view or target pointer; the owned buffer is kept for reuse. */
-    col_reader->decoded_values = col_reader->owned_values;
-    col_reader->decoded_ownership = CARQUET_DATA_OWNED;
-    col_reader->dense_indices = false;
-
-    /* Free BYTE_ARRAY page data retention list */
-    carquet_column_clear_retained_pages(col_reader);
-
-    col_reader->dense_cursor_pos = -1;
-    col_reader->dense_cursor_val = 0;
 
     /* Keep reusable buffers: page_buffer, decoded_values, decoded_def_levels,
      * decoded_rep_levels, indices_buffer, decompress_buffer, scratch levels.

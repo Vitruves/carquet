@@ -816,7 +816,8 @@ static void read_projected_column(
     bool try_zero_copy = allow_zero_copy &&
                          (max_def == 0) &&
                          (!col_reader->page_loaded) &&
-                         !use_dict_preserve;
+                         !use_dict_preserve &&
+                         column_is_zero_copy_candidate(col_reader, col_data->type, max_def);
 
     if (try_zero_copy) {
         /* Trigger page load to check if it's a zero-copy page */
@@ -879,18 +880,19 @@ static void read_projected_column(
     col_data->data_capacity = data_size;
     col_data->ownership = CARQUET_DATA_VIEW;  /* Pool owns the buffer */
 
-    /* Only allocate null bitmap for OPTIONAL columns */
+    /* Only allocate null bitmap and def levels for OPTIONAL columns */
+    int16_t* def_levels = NULL;
     if (max_def > 0) {
         size_t bitmap_size = ((size_t)rows_to_read + 7) / 8;
         col_data->null_bitmap = pool_ensure_bitmap(pool, bitmap_size);
+        def_levels = pool_ensure_def_levels(pool, (size_t)rows_to_read);
+        if (!col_data->null_bitmap || !def_levels) {
+            BR_COLUMN_FAIL(col_reader, read_error, CARQUET_ERROR_OUT_OF_MEMORY,
+                "Column %d: failed to allocate null bitmap or definition levels", col_i);
+            return;
+        }
     } else {
         col_data->null_bitmap = NULL;  /* REQUIRED columns have no nulls */
-    }
-
-    /* Read values (reuse pooled def_levels buffer) */
-    int16_t* def_levels = NULL;
-    if (max_def > 0) {
-        def_levels = pool_ensure_def_levels(pool, (size_t)rows_to_read);
     }
 
     /* _ex, not the plain form: it clears col_reader->last_error on entry and
@@ -980,14 +982,6 @@ static carquet_worker_pool_t* br_column_pool(carquet_batch_reader_t* br) {
     }
     for (int32_t i = 0; i < br->num_projected; i++) br->col_task_args[i] = &br->col_tasks[i];
     return br->col_pool;
-}
-
-static void br_prefetch_task(void* arg) {
-    br_col_task_t* t = (br_col_task_t*)arg;
-    carquet_column_reader_t* col_reader = t->br->col_readers[t->col];
-    if (col_reader && !col_reader->page_loaded && col_reader->values_remaining > 0) {
-        (void)carquet_column_read_batch(col_reader, NULL, 0, NULL, NULL);
-    }
 }
 
 static void br_read_task(void* arg) {
@@ -1529,7 +1523,8 @@ carquet_batch_reader_t* carquet_batch_reader_create(
             const parquet_row_group_t* rgm = &reader->metadata.row_groups[batch_reader->rg_order[r]];
             if (rgm->columns && file_col < rgm->num_columns &&
                 rgm->columns[file_col].has_metadata &&
-                rgm->columns[file_col].metadata.has_dictionary_page_offset) {
+                rgm->columns[file_col].metadata.has_dictionary_page_offset &&
+                rgm->columns[file_col].metadata.dictionary_page_offset > 0) {
                 pipeline_safe = false;
             }
         }
@@ -1538,25 +1533,45 @@ carquet_batch_reader_t* carquet_batch_reader_create(
     if (pipeline_safe &&
         br_parallel_io(reader) &&
         (batch_reader->rg_order_len > 1 || total_pipeline_rows >= 500000)) {
-        /* Worth pre-reading when a projected column needs real decoding:
-         * a codec, definition levels or a dictionary. Uncompressed PLAIN
-         * REQUIRED columns are served as page views by the sequential path. */
-        bool needs_decode = false;
+        /* Worth pre-reading when a projected column needs real decoding (a
+         * codec, definition levels, a dictionary, or a non-PLAIN encoding),
+         * OR when mmap is disabled (so zero-copy page views are impossible
+         * anyway and parallel pread across row groups is much faster).
+         * Uncompressed mmap PLAIN REQUIRED columns stay on the sequential
+         * path where they are served as zero-copy page views. */
+        bool needs_decode = (reader->mmap_data == NULL);
         const parquet_file_metadata_t* meta = &reader->metadata;
-        if (meta->num_row_groups > 0 && meta->row_groups[0].columns) {
-            for (int32_t ci = 0; ci < batch_reader->num_projected; ci++) {
+        int32_t sample_rg = (batch_reader->rg_order_len > 0) ? batch_reader->rg_order[0] : 0;
+        if (!needs_decode && meta->num_row_groups > 0 &&
+            sample_rg >= 0 && sample_rg < meta->num_row_groups &&
+            meta->row_groups[sample_rg].columns) {
+            const parquet_row_group_t* srg = &meta->row_groups[sample_rg];
+            for (int32_t ci = 0; ci < batch_reader->num_projected && !needs_decode; ci++) {
                 int32_t file_col = batch_reader->projected_columns[ci];
                 if (batch_reader->projected_max_defs[ci] > 0) {
                     needs_decode = true;
                     break;
                 }
-                if (file_col < meta->row_groups[0].num_columns) {
-                    const parquet_column_chunk_t* chunk = &meta->row_groups[0].columns[file_col];
-                    if (chunk->has_metadata &&
-                        (chunk->metadata.codec != CARQUET_COMPRESSION_UNCOMPRESSED ||
-                         chunk->metadata.has_dictionary_page_offset)) {
-                        needs_decode = true;
-                        break;
+                if (file_col < srg->num_columns) {
+                    const parquet_column_chunk_t* chunk = &srg->columns[file_col];
+                    if (chunk->has_metadata) {
+                        if (chunk->metadata.codec != CARQUET_COMPRESSION_UNCOMPRESSED ||
+                            chunk->metadata.has_dictionary_page_offset) {
+                            needs_decode = true;
+                            break;
+                        }
+                        for (int32_t ei = 0; ei < chunk->metadata.num_encodings; ei++) {
+                            carquet_encoding_t enc = chunk->metadata.encodings[ei];
+                            if (enc == CARQUET_ENCODING_BYTE_STREAM_SPLIT ||
+                                enc == CARQUET_ENCODING_DELTA_BINARY_PACKED ||
+                                enc == CARQUET_ENCODING_DELTA_LENGTH_BYTE_ARRAY ||
+                                enc == CARQUET_ENCODING_DELTA_BYTE_ARRAY ||
+                                enc == CARQUET_ENCODING_RLE_DICTIONARY ||
+                                enc == CARQUET_ENCODING_PLAIN_DICTIONARY) {
+                                needs_decode = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1618,8 +1633,14 @@ carquet_batch_reader_t* carquet_batch_reader_create(
                      * offer the pool too few tasks (few row groups and/or
                      * columns). Aim for ~32 tasks per thread per window. */
                     int32_t np = batch_reader->num_projected;
+                    int64_t max_rg_rows_split = 0;
+                    for (int32_t r = 0; r < batch_reader->rg_order_len; r++) {
+                        int64_t rr = meta->row_groups[batch_reader->rg_order[r]].num_rows;
+                        if (rr > max_rg_rows_split) max_rg_rows_split = rr;
+                    }
                     int32_t max_splits = 1;
-                    if (batch_reader->slot_sync_init && np > 0) {
+                    /* plan_page_splits never splits chunks under 2 * 65536 rows. */
+                    if (batch_reader->slot_sync_init && np > 0 && max_rg_rows_split >= 131072) {
                         int64_t budget = 32 * (int64_t)pt;
                         int64_t base_tasks = (int64_t)depth * np;
                         int64_t ms = budget / base_tasks;
@@ -1774,6 +1795,7 @@ static carquet_status_t open_row_group_readers(
         carquet_column_reader_t* cr = batch_reader->col_readers[i];
         cr->preserve_dictionary = batch_reader->config.preserve_dictionaries &&
             cr->col_meta && cr->col_meta->has_dictionary_page_offset &&
+            cr->col_meta->dictionary_page_offset > 0 &&
             cr->max_rep_level == 0;  /* nested columns can't expose preserved indices */
     }
 
@@ -2126,9 +2148,36 @@ static void scatter_dense_by_bits(uint8_t* dst, const uint8_t* src, int64_t nden
         }                                                                        \
     } while (0)
 
-static void gather_rows_by_bits(uint8_t* dst, const void* dict, const uint32_t* idx,
+extern int64_t carquet_dispatch_gather_bits(void* dst, const void* dict,
+                                            const uint32_t* idx, int64_t nidx,
+                                            const uint8_t* bm, int64_t at, int64_t n,
+                                            size_t value_size, int64_t* consumed);
+
+static void gather_rows_by_bits(uint8_t* dst, const void* dict,
+                                const uint32_t* idx, int64_t nidx,
                                 const uint8_t* bm, int64_t at, int64_t n,
                                 size_t value_size) {
+    if (nidx <= 0) {
+        memset(dst, 0, (size_t)n * value_size);
+        return;
+    }
+    if (value_size == 4 || value_size == 8) {
+        int64_t used = 0;
+        int64_t rows = carquet_dispatch_gather_bits(dst, dict, idx, nidx,
+                                                    bm, at, n, value_size, &used);
+        if (rows > 0) {
+            dst += (size_t)rows * value_size;
+            idx += used;
+            nidx -= used;
+            at += rows;
+            n -= rows;
+            if (n <= 0) return;
+            if (nidx <= 0) {
+                memset(dst, 0, (size_t)n * value_size);
+                return;
+            }
+        }
+    }
     if (value_size == 8) {
         GATHER_ROWS_BODY(uint64_t);
     } else {
@@ -2218,7 +2267,7 @@ static bool lazy_rows_to_dest(carquet_column_reader_t* cr, uint8_t* dst,
                     return false;
                 }
             }
-            gather_rows_by_bits(d, cr->dictionary_data, idx, pb, pvr + off, rows,
+            gather_rows_by_bits(d, cr->dictionary_data, idx, np, pb, pvr + off, rows,
                                 value_size);
             break;
         }
@@ -3293,6 +3342,10 @@ static void pipeline_fill(carquet_batch_reader_t* br) {
                 const parquet_column_metadata_t* cmeta = slot->col_readers[i]->col_meta;
                 if (cmeta && cmeta->total_compressed_size > 0 && cmeta->data_page_offset >= 0) {
                     int64_t lo = cmeta->data_page_offset;
+                    if (cmeta->has_dictionary_page_offset && cmeta->dictionary_page_offset >= 0 &&
+                        cmeta->dictionary_page_offset < lo) {
+                        lo = cmeta->dictionary_page_offset;
+                    }
                     int64_t hi = lo + cmeta->total_compressed_size;
                     if (lo < range_lo) range_lo = lo;
                     if (hi > range_hi) range_hi = hi;
@@ -3907,6 +3960,27 @@ static carquet_status_t batch_reader_next_row_range(
     return CARQUET_OK;
 }
 
+/* Drain any in-flight pipeline workers and discard pre-read slots so the
+ * reader can restart cleanly after changing row-range or page-filter state. */
+static void batch_reader_reset_pipeline(carquet_batch_reader_t* reader) {
+    if (reader->pipeline && reader->pool) {
+        carquet_worker_pool_wait(reader->pool);
+        for (int32_t s = 0; s < reader->pipeline_depth; s++) {
+            rg_slot_t* slot = &reader->pipeline[s];
+            if (slot->rg_index >= 0) {
+                slot_release_filter_state(slot, reader->num_projected);
+                slot->rg_index = -1;
+            }
+        }
+    }
+    reader->pipeline_head = 0;
+    reader->pipeline_count = 0;
+    reader->rg_order_next = 0;
+    reader->pipeline_dead = false;
+    reader->pipeline_error.code = CARQUET_OK;
+    reader->pipeline_error.message[0] = '\0';
+}
+
 carquet_status_t carquet_batch_reader_set_row_range(
     carquet_batch_reader_t* reader, int64_t offset, int64_t limit) {
 
@@ -3914,6 +3988,7 @@ carquet_status_t carquet_batch_reader_set_row_range(
 
     /* offset==0 && limit<0 clears any active range (full sequential read). */
     if (offset == 0 && limit < 0) {
+        batch_reader_reset_pipeline(reader);
         reader->row_range_active = false;
         reader->rr_rg_open = false;
         reader->current_row_group = -1;
@@ -3928,6 +4003,8 @@ carquet_status_t carquet_batch_reader_set_row_range(
     if (reader->filter_clauses && reader->filter_clause_count > 0) {
         return CARQUET_ERROR_INVALID_ARGUMENT;
     }
+
+    batch_reader_reset_pipeline(reader);
 
     int64_t end;
     if (limit < 0) {
@@ -3964,6 +4041,7 @@ carquet_status_t carquet_batch_reader_set_page_filter(
     /* reader is nonnull per API contract. */
 
     if (clauses == NULL || count <= 0) {
+        batch_reader_reset_pipeline(reader);
         reader->filter_clauses = NULL;
         reader->filter_clause_count = 0;
         carquet_row_range_list_clear(&reader->current_rg_ranges);
@@ -3972,6 +4050,8 @@ carquet_status_t carquet_batch_reader_set_page_filter(
         reader->current_range_rows_emitted = 0;
         reader->range_positioned = false;
         filter_release_offset_indexes(reader);
+        reader->current_row_group = -1;
+        reader->rows_read_in_group = 0;
         return CARQUET_OK;
     }
 
@@ -3990,18 +4070,8 @@ carquet_status_t carquet_batch_reader_set_page_filter(
 
     /* If a pipeline is currently active, drain in-flight tasks and drop
      * any pre-read slots whose contents predate the new filter state. */
-    if (reader->pipeline_active && reader->pool) {
-        carquet_worker_pool_wait(reader->pool);
-        for (int32_t s = 0; s < reader->pipeline_depth; s++) {
-            rg_slot_t* slot = &reader->pipeline[s];
-            if (slot->rg_index >= 0) {
-                slot_release_filter_state(slot, reader->num_projected);
-                slot->rg_index = -1;
-            }
-        }
-        reader->pipeline_head = 0;
-        reader->pipeline_count = 0;
-        reader->rg_order_next = 0;
+    batch_reader_reset_pipeline(reader);
+    if (reader->pipeline_active) {
         /* The pipeline's filtered pre-read is REQUIRED-only: with a column
          * that has definition levels, serve the filter from the sequential
          * range iterator instead. */
@@ -4556,36 +4626,32 @@ static carquet_status_t batch_reader_next_impl(
         }
     }
 
-#ifdef _OPENMP
-    {
-        int num_threads = batch_reader->config.num_threads;
-        if (num_threads <= 0) num_threads = omp_get_max_threads();
-        if (num_threads > batch_reader->num_projected) num_threads = batch_reader->num_projected;
-        if (num_threads < 1) num_threads = 1;
-
-        int32_t omp_i;
-        #pragma omp parallel for num_threads(num_threads) schedule(dynamic, 1) if(parallel_io && needs_decompression && num_threads > 1)
-        for (omp_i = 0; omp_i < batch_reader->num_projected; omp_i++) {
-            carquet_column_reader_t* col_reader = batch_reader->col_readers[omp_i];
-            if (col_reader && !col_reader->page_loaded && col_reader->values_remaining > 0) {
-                (void)carquet_column_read_batch(col_reader, NULL, 0, NULL, NULL);
-            }
+    /* Preload pages only when every projected column is a zero-copy candidate
+     * (uncompressed mmap fixed-width REQUIRED), so clamp_rows_to_zero_copy_window
+     * can inspect page sizes. For compressed / non-zero-copy columns, skipping
+     * this prefetch avoids a second parallel barrier AND lets the main read
+     * phase decode directly into col_pool->data via direct_target (zero copy). */
+    bool all_zero_copy_candidates = (batch_reader->num_projected > 0);
+    for (int32_t pi = 0; pi < batch_reader->num_projected; pi++) {
+        if (!column_is_zero_copy_candidate(
+                batch_reader->col_readers[pi],
+                batch_reader->projected_types[pi],
+                batch_reader->projected_max_defs[pi])) {
+            all_zero_copy_candidates = false;
+            break;
         }
     }
-#else
-    bool big_batch = rows_to_read * (int64_t)batch_reader->num_projected >= CARQUET_PARALLEL_MIN_VALUES;
-    if (parallel_io && needs_decompression && batch_reader->num_projected > 1 && big_batch &&
-        br_column_pool(batch_reader)) {
-        br_column_parallel_for(batch_reader, br_prefetch_task, NULL, 0);
-    } else {
+
+    if (all_zero_copy_candidates) {
         for (int32_t pi = 0; pi < batch_reader->num_projected; pi++) {
             carquet_column_reader_t* col_reader = batch_reader->col_readers[pi];
             if (col_reader && !col_reader->page_loaded && col_reader->values_remaining > 0) {
-                (void)carquet_column_read_batch(col_reader, NULL, 0, NULL, NULL);
+                int64_t preloaded = carquet_column_read_batch(col_reader, NULL, 0, NULL, NULL);
+                (void)preloaded;
             }
         }
     }
-#endif
+    (void)needs_decompression;
 
     /* If every projected column is backed by a direct page view, trim the
      * batch to the smallest currently available page slice. This avoids
@@ -4657,6 +4723,7 @@ static carquet_status_t batch_reader_next_impl(
         }
     }
 #else
+    bool big_batch = rows_to_read * (int64_t)batch_reader->num_projected >= CARQUET_PARALLEL_MIN_VALUES;
     if (parallel_io && batch_reader->num_projected > 1 && !all_zero_copy_ready && big_batch &&
         br_column_pool(batch_reader)) {
         br_column_parallel_for(batch_reader, br_read_task, new_batch, rows_to_read);

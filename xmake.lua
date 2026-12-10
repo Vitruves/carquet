@@ -11,7 +11,7 @@
 -- Enable optional pieces individually, e.g. `xmake f --tests=y --fuzz=y`.
 
 set_project("carquet")
-set_version("0.9.0")
+set_version("0.9.1")
 -- gnu11, not strict c11: matches CMake's `set(CMAKE_C_STANDARD 11)` (GNU
 -- extensions stay on by default). Under strict -std=c11 the POSIX feature-test
 -- macros are off, so functions like strdup/posix_memalign aren't declared and
@@ -103,7 +103,7 @@ option("avx512")
                     (void)v;
                 }
             ]]}, {sourcekind = "cc", includes = "immintrin.h",
-                  cflags = {"-mavx512f", "-mavx512bw", "-mavx512vl"}})
+                  cflags = {"-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mavx512cd"}})
         end)
         -- Only disable when the probe ran and failed; keep enabled if it errored.
         if ok and not has then
@@ -295,7 +295,7 @@ target("carquet")
         if has_config("avx512") then
             add_defines("CARQUET_ENABLE_AVX512")
             add_files("src/simd/x86/avx512_ops.c",
-                {cflags = GCC_LIKE and {"-mavx512f", "-mavx512bw", "-mavx512vl", "-fno-lto"}
+                {cflags = GCC_LIKE and {"-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mavx512cd", "-mbmi2", "-mpopcnt", "-fno-lto"}
                                     or {"/arch:AVX512"}})
         end
     end

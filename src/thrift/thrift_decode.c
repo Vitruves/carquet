@@ -76,6 +76,10 @@ uint64_t thrift_read_varint(thrift_decoder_t* dec) {
         }
 
         uint8_t byte = read_byte_raw(dec);
+        if (shift == 63 && byte > 1) {
+            set_error(dec, CARQUET_ERROR_THRIFT_DECODE, "Varint overflow");
+            return 0;
+        }
         result |= (uint64_t)(byte & 0x7F) << shift;
 
         if ((byte & 0x80) == 0) {
@@ -141,13 +145,18 @@ bool thrift_read_bool(thrift_decoder_t* dec) {
 
 const uint8_t* thrift_read_binary(thrift_decoder_t* dec, int32_t* length) {
     /* Length is a varint */
-    int32_t len = (int32_t)thrift_read_varint(dec);
-
-    if (len < 0) {
-        set_error(dec, CARQUET_ERROR_THRIFT_DECODE, "Negative binary length");
+    uint64_t raw_len = thrift_read_varint(dec);
+    if (dec->status != CARQUET_OK) {
         *length = 0;
         return NULL;
     }
+
+    if (raw_len > (uint64_t)INT32_MAX) {
+        set_error(dec, CARQUET_ERROR_THRIFT_DECODE, "Invalid binary length");
+        *length = 0;
+        return NULL;
+    }
+    int32_t len = (int32_t)raw_len;
 
     if (!has_bytes(dec, (size_t)len)) {
         set_error(dec, CARQUET_ERROR_THRIFT_TRUNCATED, "Truncated binary data");
@@ -168,7 +177,11 @@ char* thrift_read_string_alloc(thrift_decoder_t* dec) {
     if (!data && length == 0 && dec->status == CARQUET_OK) {
         /* Empty string */
         char* str = (char*)carquet_mem_malloc(1);
-        if (str) str[0] = '\0';
+        if (!str) {
+            set_error(dec, CARQUET_ERROR_OUT_OF_MEMORY, "Failed to allocate string");
+            return NULL;
+        }
+        str[0] = '\0';
         return str;
     }
 
@@ -252,7 +265,14 @@ bool thrift_read_field_begin(thrift_decoder_t* dec,
         *field_id = thrift_read_i16(dec);
     } else {
         /* Field ID is delta from previous */
-        *field_id = prev_field_id + delta;
+        int32_t next_id = (int32_t)prev_field_id + (int32_t)delta;
+        if (next_id > INT16_MAX) {
+            set_error(dec, CARQUET_ERROR_THRIFT_DECODE, "Field ID overflow");
+            *type = THRIFT_TYPE_STOP;
+            *field_id = 0;
+            return false;
+        }
+        *field_id = (int16_t)next_id;
     }
 
     /* Update last field ID */
@@ -296,15 +316,19 @@ void thrift_read_list_begin(thrift_decoder_t* dec,
 
     if (size_and_type == 0x0F) {
         /* Size is encoded as a separate varint */
-        *count = (int32_t)thrift_read_varint(dec);
+        uint64_t raw_count = thrift_read_varint(dec);
+        if (dec->status != CARQUET_OK) {
+            *count = 0;
+            return;
+        }
+        if (raw_count > (uint64_t)INT32_MAX) {
+            set_error(dec, CARQUET_ERROR_THRIFT_DECODE, "Invalid list size");
+            *count = 0;
+            return;
+        }
+        *count = (int32_t)raw_count;
     } else {
         *count = size_and_type;
-    }
-
-    if (*count < 0) {
-        set_error(dec, CARQUET_ERROR_THRIFT_DECODE, "Negative list size");
-        *count = 0;
-        return;
     }
 
     /* Each list element consumes at least 1 byte, so count cannot exceed
@@ -334,15 +358,22 @@ void thrift_read_map_begin(thrift_decoder_t* dec,
                             thrift_type_t* value_type,
                             int32_t* count) {
     /* Size first */
-    *count = (int32_t)thrift_read_varint(dec);
-
-    if (*count < 0) {
-        set_error(dec, CARQUET_ERROR_THRIFT_DECODE, "Negative map size");
+    uint64_t raw_count = thrift_read_varint(dec);
+    if (dec->status != CARQUET_OK) {
         *count = 0;
         *key_type = THRIFT_TYPE_STOP;
         *value_type = THRIFT_TYPE_STOP;
         return;
     }
+
+    if (raw_count > (uint64_t)INT32_MAX) {
+        set_error(dec, CARQUET_ERROR_THRIFT_DECODE, "Invalid map size");
+        *count = 0;
+        *key_type = THRIFT_TYPE_STOP;
+        *value_type = THRIFT_TYPE_STOP;
+        return;
+    }
+    *count = (int32_t)raw_count;
 
     if (*count == 0) {
         *key_type = THRIFT_TYPE_STOP;
@@ -381,7 +412,7 @@ static void thrift_skip_element(thrift_decoder_t* dec, thrift_type_t type) {
     if (type == THRIFT_TYPE_TRUE || type == THRIFT_TYPE_FALSE) {
         if (dec->status == CARQUET_OK &&
             carquet_buffer_reader_skip(&dec->reader, 1) != CARQUET_OK) {
-            set_error(dec, CARQUET_ERROR_THRIFT_DECODE, "Truncated boolean element");
+            set_error(dec, CARQUET_ERROR_THRIFT_TRUNCATED, "Truncated boolean element");
         }
         return;
     }
@@ -408,7 +439,9 @@ void thrift_skip(thrift_decoder_t* dec, thrift_type_t type) {
             break;
 
         case THRIFT_TYPE_BYTE:
-            carquet_buffer_reader_skip(&dec->reader, 1);
+            if (carquet_buffer_reader_skip(&dec->reader, 1) != CARQUET_OK) {
+                set_error(dec, CARQUET_ERROR_THRIFT_TRUNCATED, "Truncated byte");
+            }
             break;
 
         case THRIFT_TYPE_I16:
@@ -418,7 +451,9 @@ void thrift_skip(thrift_decoder_t* dec, thrift_type_t type) {
             break;
 
         case THRIFT_TYPE_DOUBLE:
-            carquet_buffer_reader_skip(&dec->reader, 8);
+            if (carquet_buffer_reader_skip(&dec->reader, 8) != CARQUET_OK) {
+                set_error(dec, CARQUET_ERROR_THRIFT_TRUNCATED, "Truncated double");
+            }
             break;
 
         case THRIFT_TYPE_BINARY: {
@@ -479,7 +514,9 @@ void thrift_skip(thrift_decoder_t* dec, thrift_type_t type) {
         }
 
         case THRIFT_TYPE_UUID:
-            carquet_buffer_reader_skip(&dec->reader, 16);
+            if (carquet_buffer_reader_skip(&dec->reader, 16) != CARQUET_OK) {
+                set_error(dec, CARQUET_ERROR_THRIFT_TRUNCATED, "Truncated UUID");
+            }
             break;
 
         default:

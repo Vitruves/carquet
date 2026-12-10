@@ -83,6 +83,9 @@ static size_t read_uleb128(const uint8_t* data, size_t size, uint64_t* value) {
 
     while (i < size && i < 10) {
         uint8_t b = data[i++];
+        if (shift == 63 && b > 1) {
+            return 0; /* Overflow (> 64-bit ULEB128) */
+        }
         *value |= ((uint64_t)(b & 0x7F)) << shift;
         if ((b & 0x80) == 0) {
             return i;
@@ -165,13 +168,17 @@ static carquet_status_t delta_decoder_init(delta_decoder_t* dec,
 
     /* Block size */
     bytes = read_uleb128(data + dec->pos, size - dec->pos, &val);
-    if (bytes == 0) return CARQUET_ERROR_DECODE;
+    if (bytes == 0 || val == 0 || val > (uint64_t)DELTA_MAX_BLOCK_SIZE) {
+        return CARQUET_ERROR_DECODE;
+    }
     dec->block_size = (int32_t)val;
     dec->pos += bytes;
 
     /* Mini-blocks per block */
     bytes = read_uleb128(data + dec->pos, size - dec->pos, &val);
-    if (bytes == 0) return CARQUET_ERROR_DECODE;
+    if (bytes == 0 || val == 0 || val > (uint64_t)dec->block_size) {
+        return CARQUET_ERROR_DECODE;
+    }
     dec->mini_blocks_per_block = (int32_t)val;
     dec->pos += bytes;
 
@@ -217,7 +224,10 @@ static carquet_status_t delta_decoder_init(delta_decoder_t* dec,
      * allocated, so header-decode failures must free them (delta_decoder_destroy
      * is a no-op for the inline-buffer case) rather than leak. */
     bytes = read_uleb128(data + dec->pos, size - dec->pos, &val);
-    if (bytes == 0) { delta_decoder_destroy(dec); return CARQUET_ERROR_DECODE; }
+    if (bytes == 0 || val > (uint64_t)INT32_MAX) {
+        delta_decoder_destroy(dec);
+        return CARQUET_ERROR_DECODE;
+    }
     dec->total_values = (int32_t)val;
     dec->pos += bytes;
 
@@ -339,10 +349,19 @@ carquet_status_t carquet_delta_decode_int32(
     int32_t num_values,
     size_t* bytes_consumed) {
 
+    if (num_values < 0 || (num_values > 0 && !values)) {
+        return CARQUET_ERROR_INVALID_ARGUMENT;
+    }
+
     delta_decoder_t dec;
     carquet_status_t status = delta_decoder_init(&dec, data, data_size);
     if (status != CARQUET_OK) {
         return status;
+    }
+
+    if (num_values > dec.total_values) {
+        delta_decoder_destroy(&dec);
+        return CARQUET_ERROR_DECODE;
     }
 
     if (num_values == 0) {
@@ -386,10 +405,19 @@ carquet_status_t carquet_delta_decode_int64(
     int32_t num_values,
     size_t* bytes_consumed) {
 
+    if (num_values < 0 || (num_values > 0 && !values)) {
+        return CARQUET_ERROR_INVALID_ARGUMENT;
+    }
+
     delta_decoder_t dec;
     carquet_status_t status = delta_decoder_init(&dec, data, data_size);
     if (status != CARQUET_OK) {
         return status;
+    }
+
+    if (num_values > dec.total_values) {
+        delta_decoder_destroy(&dec);
+        return CARQUET_ERROR_DECODE;
     }
 
     if (num_values == 0) {
@@ -493,26 +521,31 @@ static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc) {
         }
     }
 
-    /* Calculate bit widths for each mini-block first to determine space needed */
-    int mini_block_size = enc->block_size / enc->mini_blocks_per_block;
+    /* Calculate bit widths and adjusted deltas in a single pass per mini-block.
+     * Bitwise OR of non-negative adjusted deltas has the exact same highest set
+     * bit as their maximum, eliminating branches in the inner loop. */
+    const int mini_block_size = enc->block_size / enc->mini_blocks_per_block;
     uint8_t bit_widths[DELTA_MINI_BLOCKS];
+    uint64_t adjusted_buf[DELTA_BLOCK_SIZE];
     size_t packed_bytes_needed = 0;
 
     for (int mb = 0; mb < enc->mini_blocks_per_block; mb++) {
-        uint64_t max_val = 0;
+        uint64_t or_val = 0;
         int start = mb * mini_block_size;
         int end = start + mini_block_size;
         if (end > enc->delta_count) end = enc->delta_count;
 
         for (int i = start; i < end; i++) {
-            /* Use unsigned subtraction to avoid overflow UB */
             uint64_t adjusted = (uint64_t)enc->deltas[i] - (uint64_t)min_delta;
-            if (adjusted > max_val) max_val = adjusted;
+            adjusted_buf[i] = adjusted;
+            or_val |= adjusted;
+        }
+        for (int i = end; i < start + mini_block_size; i++) {
+            adjusted_buf[i] = 0;
         }
 
-        bit_widths[mb] = (uint8_t)bit_width_required(max_val);
+        bit_widths[mb] = (uint8_t)bit_width_required(or_val);
         if (bit_widths[mb] > 0) {
-            /* Every width is bit-packed: mini_block_size * bit_width / 8 */
             packed_bytes_needed += (size_t)mini_block_size * bit_widths[mb] / 8;
         }
     }
@@ -533,36 +566,18 @@ static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc) {
     /* Write packed deltas for each mini-block */
     for (int mb = 0; mb < enc->mini_blocks_per_block; mb++) {
         int start = mb * mini_block_size;
-        int end = start + mini_block_size;
-        if (end > enc->delta_count) end = enc->delta_count;
-
         if (bit_widths[mb] == 0) continue;
 
         /* Pack values - use 64-bit packing for large bit widths */
         if (bit_widths[mb] <= 32) {
             uint32_t to_pack[DELTA_MINI_BLOCK_SIZE];
-            for (int i = start; i < end; i++) {
-                /* Use unsigned subtraction to avoid overflow UB */
-                to_pack[i - start] = (uint32_t)((uint64_t)enc->deltas[i] - (uint64_t)min_delta);
-            }
-            /* Pad with zeros */
-            for (int i = end - start; i < mini_block_size; i++) {
-                to_pack[i] = 0;
+            for (int i = 0; i < mini_block_size; i++) {
+                to_pack[i] = (uint32_t)adjusted_buf[start + i];
             }
             enc->pos += carquet_bitpack_32(to_pack, mini_block_size,
                                             bit_widths[mb], enc->data + enc->pos);
         } else {
-            /* Wider than 32 bits: same bit packing over 64-bit values */
-            uint64_t to_pack[DELTA_MINI_BLOCK_SIZE];
-            for (int i = start; i < end; i++) {
-                /* Use unsigned subtraction to avoid overflow UB */
-                to_pack[i - start] = (uint64_t)enc->deltas[i] - (uint64_t)min_delta;
-            }
-            /* Pad with zeros */
-            for (int i = end - start; i < mini_block_size; i++) {
-                to_pack[i] = 0;
-            }
-            delta_bitpack_64(to_pack, mini_block_size, bit_widths[mb],
+            delta_bitpack_64(adjusted_buf + start, mini_block_size, bit_widths[mb],
                              enc->data + enc->pos);
             enc->pos += (size_t)mini_block_size * bit_widths[mb] / 8;
         }
@@ -578,6 +593,10 @@ carquet_status_t carquet_delta_encode_int32(
     uint8_t* data,
     size_t data_capacity,
     size_t* bytes_written) {
+
+    if (num_values < 0 || !bytes_written) {
+        return CARQUET_ERROR_INVALID_ARGUMENT;
+    }
 
     delta_encoder_t enc;
     delta_encoder_init(&enc, data, data_capacity);
@@ -639,6 +658,10 @@ carquet_status_t carquet_delta_encode_int64(
     uint8_t* data,
     size_t data_capacity,
     size_t* bytes_written) {
+
+    if (num_values < 0 || !bytes_written) {
+        return CARQUET_ERROR_INVALID_ARGUMENT;
+    }
 
     delta_encoder_t enc;
     delta_encoder_init(&enc, data, data_capacity);

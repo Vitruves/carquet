@@ -13,10 +13,12 @@
 #   BUILD=build       build directory
 #   PREFIX=/usr/local install prefix (for `make install`)
 #   JOBS=8            parallel build jobs (default: detected core count)
+#   ARROW_ROOT=       Arrow/Parquet C++ install prefix (for `make benchmark`)
 
-BUILD  ?= build
-JOBS   ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
-CMAKE  ?= cmake
+BUILD      ?= build
+JOBS       ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+CMAKE      ?= cmake
+ARROW_ROOT ?= $(CARQUET_ARROW_CPP_ROOT)
 
 # Common invocations
 CONFIGURE = $(CMAKE) -B $(BUILD)
@@ -33,7 +35,7 @@ help:              ## list available targets
 		| sed -E 's/^([a-zA-Z]+):.*## (.*)/\1|\2/' \
 		| awk -F'|' '{printf "  \033[1m%-12s\033[0m %s\n", $$1, $$2}'
 	@echo
-	@echo "Variables: BUILD=$(BUILD) PREFIX=<prefix> JOBS=$(JOBS)"
+	@echo "Variables: BUILD=$(BUILD) PREFIX=<prefix> JOBS=$(JOBS) ARROW_ROOT=<prefix>"
 
 release:           ## optimized build (default)
 	$(CONFIGURE) -DCMAKE_BUILD_TYPE=Release
@@ -52,8 +54,8 @@ test:              ## build tests and run ctest
 	$(BUILDCMD)
 	ctest --test-dir $(BUILD) --output-on-failure
 
-benchmark:         ## build benchmark programs
-	$(CONFIGURE) -DCMAKE_BUILD_TYPE=Release -DCARQUET_BUILD_BENCHMARKS=ON
+benchmark:         ## build benchmark programs (+ Arrow C++ if installed)
+	$(CONFIGURE) -DCMAKE_BUILD_TYPE=Release -DCARQUET_BUILD_BENCHMARKS=ON -DCARQUET_BUILD_ARROW_CPP_BENCHMARK=ON$(if $(ARROW_ROOT), -DCARQUET_ARROW_CPP_ROOT="$(ARROW_ROOT)",)
 	$(BUILDCMD)
 
 fuzz:              ## build fuzz targets

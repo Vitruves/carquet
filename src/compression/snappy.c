@@ -136,11 +136,15 @@ static inline void copy64(const void* src, void* dst) {
 }
 
 static inline void copy128(const void* src, void* dst) {
+#if SNAPPY_HAVE_SSE2
+    _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)src));
+#else
     uint64_t lo, hi;
     memcpy(&lo, src, 8);
     memcpy(&hi, (const char*)src + 8, 8);
     memcpy(dst, &lo, 8);
     memcpy((char*)dst + 8, &hi, 8);
+#endif
 }
 
 /* ============================================================================
@@ -327,7 +331,7 @@ static inline uint8_t* incremental_copy(const uint8_t* src, uint8_t* op,
 
     if (pattern_size < (size_t)big_pattern) {
 #if SNAPPY_HAVE_VECTOR_SHUFFLE
-        if (SNAPPY_PREDICT_TRUE(op_limit <= buf_limit - 15)) {
+        if (SNAPPY_PREDICT_TRUE((size_t)(buf_limit - op_limit) >= 15)) {
 #if SNAPPY_HAVE_NEON
             uint8x16_t pattern = neon_load_pattern(src, (int)pattern_size);
             uint8x16_t reshuffle = neon_reshuffle_mask((int)pattern_size);
@@ -366,7 +370,7 @@ static inline uint8_t* incremental_copy(const uint8_t* src, uint8_t* op,
         return incremental_copy_slow(src, op, op_limit);
 #else  /* !SNAPPY_HAVE_VECTOR_SHUFFLE */
         /* Non-SIMD: expand pattern to at least 8 bytes by doubling */
-        if (SNAPPY_PREDICT_TRUE(op <= buf_limit - 11)) {
+        if (SNAPPY_PREDICT_TRUE((size_t)(buf_limit - op) >= 11)) {
             while (pattern_size < 8) {
                 copy64(src, op);
                 op += pattern_size;
@@ -377,7 +381,7 @@ static inline uint8_t* incremental_copy(const uint8_t* src, uint8_t* op,
                We must NOT fall through to copy128 since only 8 bytes of the
                pattern are valid; a 16-byte read would pick up garbage. */
             src = op - pattern_size;
-            while (op + 8 <= op_limit && op + 8 <= buf_limit) {
+            while ((size_t)(op_limit - op) >= 8 && (size_t)(buf_limit - op) >= 8) {
                 copy64(src, op);
                 src += 8;
                 op += 8;
@@ -391,7 +395,7 @@ static inline uint8_t* incremental_copy(const uint8_t* src, uint8_t* op,
     }
 
     /* pattern_size >= big_pattern (>= 16 with SIMD): simple block copies */
-    if (SNAPPY_PREDICT_TRUE(op_limit <= buf_limit - 15)) {
+    if (SNAPPY_PREDICT_TRUE((size_t)(buf_limit - op_limit) >= 15)) {
         copy128(src, op);
         if (op + 16 < op_limit) copy128(src + 16, op + 16);
         if (op + 32 < op_limit) copy128(src + 32, op + 32);
@@ -400,17 +404,14 @@ static inline uint8_t* incremental_copy(const uint8_t* src, uint8_t* op,
     }
 
     /* Near end of buffer: 16-byte copies until we run out of slop */
-    {
-        uint8_t* op_end = buf_limit - 16;
-        while (op < op_end) {
-            copy128(src, op);
-            op += 16;
-            src += 16;
-        }
-        if (op >= op_limit) return op_limit;
+    while ((size_t)(buf_limit - op) > 16) {
+        copy128(src, op);
+        op += 16;
+        src += 16;
     }
+    if (op >= op_limit) return op_limit;
 
-    if (SNAPPY_PREDICT_FALSE(op <= buf_limit - 8)) {
+    if (SNAPPY_PREDICT_FALSE((size_t)(buf_limit - op) >= 8)) {
         copy64(src, op);
         src += 8;
         op += 8;
@@ -560,10 +561,16 @@ carquet_status_t carquet_snappy_decompress_diag(
                 /* Use a 32-bit load and mask (like Google Snappy) */
                 uint32_t raw = 0;
                 memcpy(&raw, ip, extra_bytes <= 4 ? extra_bytes : 4);
-                /* Mask to the relevant bytes */
-                uint64_t mask64 = 0xFFFFFFFF;
-                literal_len = (raw & (uint32_t)~(mask64 << (8 * extra_bytes))) + 1;
+                /* Mask to the relevant bytes and widen to uint64_t before +1
+                 * so 0xFFFFFFFF + 1 does not wrap to 0 in uint32_t. */
+                uint64_t mask64 = 0xFFFFFFFFULL;
+                uint64_t raw_len = (uint64_t)(raw & (uint32_t)~(mask64 << (8 * extra_bytes))) + 1ULL;
                 ip += extra_bytes;
+                if (SNAPPY_PREDICT_FALSE(raw_len > (uint64_t)(ip_end - ip)))
+                    SNAPPY_FAIL(CARQUET_SNAPPY_ERR_LITERAL_INPUT, raw_len);
+                if (SNAPPY_PREDICT_FALSE(raw_len > (uint64_t)(op_end - op)))
+                    SNAPPY_FAIL(CARQUET_SNAPPY_ERR_LITERAL_OUTPUT, raw_len);
+                literal_len = (size_t)raw_len;
             }
 
             /* Fast path for short literals with enough room */
@@ -624,11 +631,11 @@ carquet_status_t carquet_snappy_decompress_diag(
                 if (length > 32) copy128(match_src + 32, op + 32);
                 if (length > 48) copy128(match_src + 48, op + 48);
                 op += length;
-            } else if (SNAPPY_PREDICT_TRUE(length <= SNAPPY_SLOP_BYTES &&
-                                           op + length <= op_limit_min_slop &&
+            } else if (SNAPPY_PREDICT_TRUE(op + length <= op_limit_min_slop &&
                                            copy_offset >= length)) {
-                /* Non-overlapping but small offset: use memmove */
-                memmove(op, match_src, SNAPPY_SLOP_BYTES);
+                /* Non-overlapping with copy_offset < 16 (hence length <= 15).
+                 * Avoids reading past op (uninitialized dst) or calling memmove. */
+                memcpy(op, match_src, length);
                 op += length;
             } else {
                 if (SNAPPY_PREDICT_FALSE(length > (size_t)(op_end - op)))
@@ -701,8 +708,8 @@ carquet_status_t carquet_snappy_decompress(
  * Snappy Compression
  * ============================================================================ */
 
-static inline uint32_t snappy_hash(uint32_t val) {
-    return (val * 0x1e35a7bd) >> (32 - SNAPPY_HASH_LOG);
+static inline uint32_t snappy_hash_shift(uint32_t val, int shift) {
+    return (val * 0x1e35a7bdU) >> shift;
 }
 
 /* Fast match length using 64-bit XOR comparison */
@@ -804,8 +811,16 @@ static uint8_t* snappy_compress_block(
     if (src_size == 0) return op;
     if (src_size < 15) return snappy_emit_literal(op, src, src_size);
 
+    /* Adaptive hash table size (256..16384 entries) so small pages/blocks
+     * only zero a few hundred bytes instead of 32 KB on every call. */
+    int hash_log = 8;
+    while (hash_log < SNAPPY_HASH_LOG && ((size_t)1 << hash_log) < src_size) {
+        hash_log++;
+    }
+    const int hash_shift = 32 - hash_log;
+    const size_t hash_size = (size_t)1 << hash_log;
     uint16_t hash_table[SNAPPY_HASH_SIZE];
-    memset(hash_table, 0, sizeof(hash_table));
+    memset(hash_table, 0, hash_size * sizeof(uint16_t));
 
     const uint8_t* const iend = src + src_size;
     const uint8_t* const ilimit = iend - 15;
@@ -814,7 +829,7 @@ static uint8_t* snappy_compress_block(
     const uint8_t* candidate;
 
     /* Pre-seed position 0 */
-    hash_table[snappy_hash(load32(src))] = 0;
+    hash_table[snappy_hash_shift(load32(src), hash_shift)] = 0;
 
     /* Try to match 16 bytes at positions 0..15 for fast startup */
     if (ilimit - ip >= 16) {
@@ -824,7 +839,7 @@ static uint8_t* snappy_compress_block(
             for (int k = 0; k < 4; k++) {
                 int i = 4 * j + k;
                 uint32_t dword = (i == 0) ? load32(ip) : (uint32_t)data;
-                uint32_t h = snappy_hash(dword);
+                uint32_t h = snappy_hash_shift(dword, hash_shift);
                 candidate = src + hash_table[h];
                 hash_table[h] = (uint16_t)(delta + i);
                 if (SNAPPY_PREDICT_FALSE(load32(candidate) == dword)) {
@@ -844,7 +859,7 @@ static uint8_t* snappy_compress_block(
     {
         uint32_t skip = 32;
         for (;;) {
-            uint32_t h = snappy_hash(load32(ip));
+            uint32_t h = snappy_hash_shift(load32(ip), hash_shift);
             uint32_t bytes_between = skip >> 5;
             skip += bytes_between;
             const uint8_t* next_ip = ip + bytes_between;
@@ -905,8 +920,8 @@ emit_match:
             }
 
             /* Insert hash entries near match end */
-            hash_table[snappy_hash(load32(ip - 1))] = (uint16_t)(ip - 1 - src);
-            uint32_t h = snappy_hash(next_dword);
+            hash_table[snappy_hash_shift(load32(ip - 1), hash_shift)] = (uint16_t)(ip - 1 - src);
+            uint32_t h = snappy_hash_shift(next_dword, hash_shift);
             candidate = src + hash_table[h];
             hash_table[h] = (uint16_t)(ip - src);
         } while (next_dword == load32(candidate) &&
@@ -917,7 +932,7 @@ emit_match:
     {
         uint32_t skip = 32;
         for (;;) {
-            uint32_t h = snappy_hash(load32(ip));
+            uint32_t h = snappy_hash_shift(load32(ip), hash_shift);
             uint32_t bytes_between = skip >> 5;
             skip += bytes_between;
             const uint8_t* next_ip = ip + bytes_between;

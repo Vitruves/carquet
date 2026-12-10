@@ -167,6 +167,7 @@ struct carquet_column_reader {
     bool has_dictionary;
     uint8_t* dictionary_data;
     size_t dictionary_size;
+    size_t dictionary_capacity; /* Allocated capacity when dictionary_ownership == OWNED */
     int32_t dictionary_count;
     uint32_t* dictionary_offsets;  /* Offset cache for O(1) BYTE_ARRAY lookup */
     carquet_data_ownership_t dictionary_ownership; /* OWNED or VIEW */

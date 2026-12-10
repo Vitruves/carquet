@@ -13,7 +13,7 @@ Every target configures `build/` and builds it in parallel; `make help` prints t
 | `make` / `make release` | Release | Static library + `carquet` CLI (the default) |
 | `make native` | Release | Same, tuned for this CPU with `-march=native` (binary does not run on older CPUs) |
 | `make shared` | Release | Shared library (`.so` / `.dylib` / `.dll`) instead of static |
-| `make benchmark` | Release | Benchmark programs (`benchmark_carquet`, profiling targets) |
+| `make benchmark` | Release | Benchmark programs (`benchmark_carquet`, profiling targets, plus `benchmark_arrow_cpp` if Arrow/Parquet C++ is installed) |
 | `make debug` | Debug | Library + CLI with assertions, no optimization |
 | `make test` | Debug | Test suite, then runs it with `ctest` |
 | `make dev` | Debug | Everything: tests, examples, benchmarks, interop programs |
@@ -27,6 +27,7 @@ Every target configures `build/` and builds it in parallel; `make help` prints t
 | `BUILD` | `build` | `make test BUILD=build-debug` (keep several configurations side by side) |
 | `JOBS` | number of cores | `make JOBS=4` |
 | `CMAKE` | `cmake` | `make CMAKE=/opt/cmake/bin/cmake` |
+| `ARROW_ROOT` | auto-detected | `make benchmark ARROW_ROOT=/opt/arrow` (custom Arrow/Parquet C++ prefix) |
 
 All targets share `build/` by default, so `make test` after `make benchmark` reconfigures it as Debug. Use `BUILD=` to keep a Release and a Debug tree apart.
 

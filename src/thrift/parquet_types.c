@@ -687,9 +687,13 @@ static void parse_column_metadata(thrift_decoder_t* dec, carquet_arena_t* arena,
                         int64_t* hist = count > 0
                             ? carquet_arena_calloc(arena, count, sizeof(int64_t))
                             : NULL;
+                        if (count > 0 && !hist) {
+                            dec->status = CARQUET_ERROR_OUT_OF_MEMORY;
+                            return;
+                        }
                         for (int32_t i = 0; i < count; i++) {
                             int64_t v = thrift_read_i64(dec);
-                            if (hist) hist[i] = v;
+                            hist[i] = v;
                         }
                         if (sfid == 2) {
                             ss->repetition_level_histogram = hist;
@@ -718,17 +722,21 @@ static void parse_column_metadata(thrift_decoder_t* dec, carquet_arena_t* arena,
                         thrift_type_t bt;
                         int16_t bfid;
                         while (thrift_read_field_begin(dec, &bt, &bfid)) {
-                            double dv = thrift_read_double(dec);
-                            switch (bfid) {
-                                case 1: g->xmin = dv; g->valid = true; break;
-                                case 2: g->xmax = dv; g->valid = true; break;
-                                case 3: g->ymin = dv; g->valid = true; break;
-                                case 4: g->ymax = dv; g->valid = true; break;
-                                case 5: g->zmin = dv; g->has_z = true; break;
-                                case 6: g->zmax = dv; g->has_z = true; break;
-                                case 7: g->mmin = dv; g->has_m = true; break;
-                                case 8: g->mmax = dv; g->has_m = true; break;
-                                default: break;
+                            if (bfid >= 1 && bfid <= 8 && bt == THRIFT_TYPE_DOUBLE) {
+                                double dv = thrift_read_double(dec);
+                                switch (bfid) {
+                                    case 1: g->xmin = dv; g->valid = true; break;
+                                    case 2: g->xmax = dv; g->valid = true; break;
+                                    case 3: g->ymin = dv; g->valid = true; break;
+                                    case 4: g->ymax = dv; g->valid = true; break;
+                                    case 5: g->zmin = dv; g->has_z = true; break;
+                                    case 6: g->zmax = dv; g->has_z = true; break;
+                                    case 7: g->mmin = dv; g->has_m = true; break;
+                                    case 8: g->mmax = dv; g->has_m = true; break;
+                                    default: break;
+                                }
+                            } else {
+                                thrift_skip(dec, bt);
                             }
                         }
                         thrift_read_struct_end(dec);

@@ -1520,8 +1520,12 @@ static carquet_status_t submit_row_group_io(carquet_writer_t* writer,
             io_page_t* grown = carquet_mem_realloc(
                 job->pages, (size_t)num_pages * sizeof(*grown));
             if (!grown) {
-                /* Jobs 0..i-1 are already queued; the drain at the next
+                /* Release the buffer just detached into job->buf since
+                 * io_jobs_in_flight was not yet incremented for slot i.
+                 * Jobs 0..i-1 are already queued; the drain at the next
                  * flush or close reclaims them. */
+                carquet_buffer_destroy(&job->buf);
+                carquet_buffer_init(&job->buf);
                 writer->io_error = CARQUET_ERROR_OUT_OF_MEMORY;
                 return CARQUET_ERROR_OUT_OF_MEMORY;
             }

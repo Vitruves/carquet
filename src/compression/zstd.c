@@ -66,7 +66,10 @@ static ZSTD_DCtx* get_dctx(void) {
     ZSTD_DCtx* dctx = (ZSTD_DCtx*)pthread_getspecific(tls_dctx_key);
     if (!dctx) {
         dctx = ZSTD_createDCtx();
-        if (dctx) pthread_setspecific(tls_dctx_key, dctx);
+        if (dctx && pthread_setspecific(tls_dctx_key, dctx) != 0) {
+            ZSTD_freeDCtx(dctx);
+            return NULL;
+        }
     }
     return dctx;
 }
@@ -77,7 +80,10 @@ static ZSTD_CCtx* get_cctx(void) {
     ZSTD_CCtx* cctx = (ZSTD_CCtx*)pthread_getspecific(tls_cctx_key);
     if (!cctx) {
         cctx = ZSTD_createCCtx();
-        if (cctx) pthread_setspecific(tls_cctx_key, cctx);
+        if (cctx && pthread_setspecific(tls_cctx_key, cctx) != 0) {
+            ZSTD_freeCCtx(cctx);
+            return NULL;
+        }
     }
     return cctx;
 }
@@ -146,7 +152,10 @@ static ZSTD_DCtx* get_dctx(void) {
     ZSTD_DCtx* dctx = (ZSTD_DCtx*)FlsGetValue(tls_dctx_index);
     if (!dctx) {
         dctx = ZSTD_createDCtx();
-        if (dctx) FlsSetValue(tls_dctx_index, dctx);
+        if (dctx && !FlsSetValue(tls_dctx_index, dctx)) {
+            ZSTD_freeDCtx(dctx);
+            return NULL;
+        }
     }
     return dctx;
 }
@@ -157,7 +166,10 @@ static ZSTD_CCtx* get_cctx(void) {
     ZSTD_CCtx* cctx = (ZSTD_CCtx*)FlsGetValue(tls_cctx_index);
     if (!cctx) {
         cctx = ZSTD_createCCtx();
-        if (cctx) FlsSetValue(tls_cctx_index, cctx);
+        if (cctx && !FlsSetValue(tls_cctx_index, cctx)) {
+            ZSTD_freeCCtx(cctx);
+            return NULL;
+        }
     }
     return cctx;
 }
