@@ -60,7 +60,7 @@ static uint32_t crc32_zlib(uint32_t crc, const uint8_t* data, size_t length) {
 #define CRC32_TARGET __attribute__((target("pclmul,sse4.1")))
 #if (defined(__GNUC__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 9)
 #define CARQUET_CRC32_VPCLMUL 1
-#define CRC32_VPCLMUL_TARGET __attribute__((target("avx512f,avx512vl,vpclmulqdq")))
+#define CRC32_VPCLMUL_TARGET __attribute__((target("avx512f,avx512vl,vpclmulqdq,pclmul,sse4.1")))
 #endif
 #endif
 
