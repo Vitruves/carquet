@@ -806,6 +806,20 @@ extern void carquet_neon_build_null_bitmap(const int16_t* def_levels, int64_t co
                                             int16_t max_def_level, uint8_t* null_bitmap);
 extern void carquet_neon_fill_def_levels(int16_t* def_levels, int64_t count, int16_t value);
 extern bool carquet_neon_levels_to_bits(const int16_t* levels, int64_t count, uint64_t* bits);
+extern int64_t carquet_neon_expand_bits_32(uint32_t* dst, const uint8_t* src, int64_t ndense,
+                                           const uint8_t* bm, int64_t at, int64_t n,
+                                           int64_t* consumed);
+extern int64_t carquet_neon_expand_bits_64(uint64_t* dst, const uint8_t* src, int64_t ndense,
+                                           const uint8_t* bm, int64_t at, int64_t n,
+                                           int64_t* consumed);
+extern int64_t carquet_neon_gather_bits_32(uint32_t* dst, const void* dict,
+                                           const uint32_t* idx, int64_t nidx,
+                                           const uint8_t* bm, int64_t at, int64_t n,
+                                           int64_t* consumed);
+extern int64_t carquet_neon_gather_bits_64(uint64_t* dst, const void* dict,
+                                           const uint32_t* idx, int64_t nidx,
+                                           const uint8_t* bm, int64_t at, int64_t n,
+                                           int64_t* consumed);
 extern void carquet_neon_minmax_i32(const int32_t* values, int64_t count, int32_t* min_value, int32_t* max_value);
 extern void carquet_neon_minmax_i64(const int64_t* values, int64_t count, int64_t* min_value, int64_t* max_value);
 extern void carquet_neon_minmax_float(const float* values, int64_t count, float* min_value, float* max_value);
@@ -1312,14 +1326,18 @@ void carquet_simd_dispatch_init(void) {
     g_dispatch.build_null_bitmap = carquet_neon_build_null_bitmap;
     g_dispatch.fill_def_levels = carquet_neon_fill_def_levels;
     g_dispatch.levels_to_bits = carquet_neon_levels_to_bits;
+#if defined(__aarch64__)
+    g_dispatch.expand_bits_32 = carquet_neon_expand_bits_32;
+    g_dispatch.expand_bits_64 = carquet_neon_expand_bits_64;
+#endif
+    g_dispatch.gather_bits_32 = carquet_neon_gather_bits_32;
+    g_dispatch.gather_bits_64 = carquet_neon_gather_bits_64;
     g_dispatch.minmax_i32 = carquet_neon_minmax_i32;
-    /* i64 min/max is a short loop with scalar compares on NEON, and measured
-     * slower than the compiler-generated scalar path on Apple Silicon. */
+    g_dispatch.minmax_i64 = carquet_neon_minmax_i64;
     g_dispatch.minmax_float = carquet_neon_minmax_float;
     g_dispatch.minmax_double = carquet_neon_minmax_double;
     g_dispatch.copy_minmax_i32 = carquet_neon_copy_minmax_i32;
-    /* Same for i64 copy+minmax: keep scalar copy/min/max, which measured
-     * substantially faster than the NEON implementation. */
+    g_dispatch.copy_minmax_i64 = carquet_neon_copy_minmax_i64;
     g_dispatch.copy_minmax_float = carquet_neon_copy_minmax_float;
     g_dispatch.copy_minmax_double = carquet_neon_copy_minmax_double;
     g_dispatch.bitunpack8_u32[1] = carquet_neon_bitunpack8_1bit;

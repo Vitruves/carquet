@@ -25,6 +25,12 @@
 
 #include <arm_neon.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CQ_NEON_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define CQ_NEON_UNLIKELY(x) (x)
+#endif
+
 static inline int64x2_t carquet_neon_min_s64(int64x2_t a, int64x2_t b) {
     uint64x2_t mask = vcltq_s64(a, b);
     return vbslq_s64(mask, a, b);
@@ -396,13 +402,26 @@ void carquet_neon_byte_stream_split_encode_double(
     const uint8_t* src = (const uint8_t*)values;
     int64_t i = 0;
 
-    /* Process 8 doubles (64 bytes) at a time using a 4-way de-interleaving
-     * structure load. vld4q_u16 splits the 64 bytes into 4 lanes by 16-bit
-     * word position; the low and high byte of each word are the even and odd
-     * output streams, extracted with vmovn/vshrn. No table lookups: LD4 is a
-     * first-class instruction on Apple Silicon and far outpaces vqtbl2q.
-     * Measured on M3 (read/write of the bare transpose): ~1.6-2x faster than
-     * the previous vqtbl path, byte-exact identical output. */
+    /* Process 16 doubles (128 bytes) at a time: two 4-way 16-bit de-interleaves
+     * followed by vuzp1q_u8/vuzp2q_u8 give 16-byte contiguous writes to all 8
+     * byte streams (half the stores and nearly half the instructions vs 8-wide). */
+    for (; i + 16 <= count; i += 16) {
+        uint16x8x4_t a = vld4q_u16((const uint16_t*)(src + i * 8));
+        uint16x8x4_t b = vld4q_u16((const uint16_t*)(src + (i + 8) * 8));
+        uint8x16_t a0 = vreinterpretq_u8_u16(a.val[0]), b0 = vreinterpretq_u8_u16(b.val[0]);
+        uint8x16_t a1 = vreinterpretq_u8_u16(a.val[1]), b1 = vreinterpretq_u8_u16(b.val[1]);
+        uint8x16_t a2 = vreinterpretq_u8_u16(a.val[2]), b2 = vreinterpretq_u8_u16(b.val[2]);
+        uint8x16_t a3 = vreinterpretq_u8_u16(a.val[3]), b3 = vreinterpretq_u8_u16(b.val[3]);
+        vst1q_u8(output + 0 * count + i, vuzp1q_u8(a0, b0));
+        vst1q_u8(output + 1 * count + i, vuzp2q_u8(a0, b0));
+        vst1q_u8(output + 2 * count + i, vuzp1q_u8(a1, b1));
+        vst1q_u8(output + 3 * count + i, vuzp2q_u8(a1, b1));
+        vst1q_u8(output + 4 * count + i, vuzp1q_u8(a2, b2));
+        vst1q_u8(output + 5 * count + i, vuzp2q_u8(a2, b2));
+        vst1q_u8(output + 6 * count + i, vuzp1q_u8(a3, b3));
+        vst1q_u8(output + 7 * count + i, vuzp2q_u8(a3, b3));
+    }
+
     for (; i + 8 <= count; i += 8) {
         uint16x8x4_t v = vld4q_u16((const uint16_t*)(src + i * 8));
         vst1_u8(output + 0 * count + i, vmovn_u16(v.val[0]));
@@ -435,11 +454,33 @@ void carquet_neon_byte_stream_split_decode_double(
     uint8_t* dst = (uint8_t*)values;
     int64_t i = 0;
 
-    /* Process 8 doubles (64 bytes) at a time. Load 8 bytes from each of the 8
-     * byte streams, recombine even/odd stream pairs into 16-bit words, then
-     * vst4q_u16 interleaves the four word lanes back into contiguous doubles.
-     * ST4 replaces the vqtbl2q gather and is markedly faster on Apple Silicon
-     * (M3: +47-69% over the previous table path, byte-exact identical). */
+    /* Process 16 doubles (128 bytes) at a time: 16-byte loads from each of the
+     * 8 streams, vzip1q_u8/vzip2q_u8 to pair adjacent byte streams into 16-bit
+     * words (8 zip ops instead of 32 uxtl/shl/orr), then two vst4q_u16 stores. */
+    for (; i + 16 <= count; i += 16) {
+        uint8x16_t s0 = vld1q_u8(data + 0 * count + i);
+        uint8x16_t s1 = vld1q_u8(data + 1 * count + i);
+        uint8x16_t s2 = vld1q_u8(data + 2 * count + i);
+        uint8x16_t s3 = vld1q_u8(data + 3 * count + i);
+        uint8x16_t s4 = vld1q_u8(data + 4 * count + i);
+        uint8x16_t s5 = vld1q_u8(data + 5 * count + i);
+        uint8x16_t s6 = vld1q_u8(data + 6 * count + i);
+        uint8x16_t s7 = vld1q_u8(data + 7 * count + i);
+
+        uint16x8x4_t lo, hi;
+        lo.val[0] = vreinterpretq_u16_u8(vzip1q_u8(s0, s1));
+        lo.val[1] = vreinterpretq_u16_u8(vzip1q_u8(s2, s3));
+        lo.val[2] = vreinterpretq_u16_u8(vzip1q_u8(s4, s5));
+        lo.val[3] = vreinterpretq_u16_u8(vzip1q_u8(s6, s7));
+        hi.val[0] = vreinterpretq_u16_u8(vzip2q_u8(s0, s1));
+        hi.val[1] = vreinterpretq_u16_u8(vzip2q_u8(s2, s3));
+        hi.val[2] = vreinterpretq_u16_u8(vzip2q_u8(s4, s5));
+        hi.val[3] = vreinterpretq_u16_u8(vzip2q_u8(s6, s7));
+
+        vst4q_u16((uint16_t*)(dst + i * 8), lo);
+        vst4q_u16((uint16_t*)(dst + (i + 8) * 8), hi);
+    }
+
     for (; i + 8 <= count; i += 8) {
         uint8x8_t s0 = vld1_u8(data + 0 * count + i);
         uint8x8_t s1 = vld1_u8(data + 1 * count + i);
@@ -451,10 +492,10 @@ void carquet_neon_byte_stream_split_decode_double(
         uint8x8_t s7 = vld1_u8(data + 7 * count + i);
 
         uint16x8x4_t v;
-        v.val[0] = vorrq_u16(vmovl_u8(s0), vshlq_n_u16(vmovl_u8(s1), 8));
-        v.val[1] = vorrq_u16(vmovl_u8(s2), vshlq_n_u16(vmovl_u8(s3), 8));
-        v.val[2] = vorrq_u16(vmovl_u8(s4), vshlq_n_u16(vmovl_u8(s5), 8));
-        v.val[3] = vorrq_u16(vmovl_u8(s6), vshlq_n_u16(vmovl_u8(s7), 8));
+        v.val[0] = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(s0, s1), vzip2_u8(s0, s1)));
+        v.val[1] = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(s2, s3), vzip2_u8(s2, s3)));
+        v.val[2] = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(s4, s5), vzip2_u8(s4, s5)));
+        v.val[3] = vreinterpretq_u16_u8(vcombine_u8(vzip1_u8(s6, s7), vzip2_u8(s6, s7)));
 
         vst4q_u16((uint16_t*)(dst + i * 8), v);
     }
@@ -567,51 +608,26 @@ void carquet_neon_gather_i32(const int32_t* dict, const uint32_t* indices,
                               int64_t count, int32_t* output) {
     int64_t i = 0;
 
-    /* Process 8 at a time with prefetching */
+    /* Load all 8 indices and values before storing so the compiler does not
+     * serialize loads behind stores due to potential aliasing between output
+     * and dict/indices, and emits paired stp stores. */
     for (; i + 8 <= count; i += 8) {
-        /* Prefetch future indices and dictionary values */
-        __builtin_prefetch(indices + i + 16, 0, 1);
+        uint32_t k0 = indices[i + 0], k1 = indices[i + 1];
+        uint32_t k2 = indices[i + 2], k3 = indices[i + 3];
+        uint32_t k4 = indices[i + 4], k5 = indices[i + 5];
+        uint32_t k6 = indices[i + 6], k7 = indices[i + 7];
 
-        /* Load indices */
-        uint32x4_t idx0 = vld1q_u32(indices + i);
-        uint32x4_t idx1 = vld1q_u32(indices + i + 4);
+        int32_t v0 = cq_load_i32u(dict + k0), v1 = cq_load_i32u(dict + k1);
+        int32_t v2 = cq_load_i32u(dict + k2), v3 = cq_load_i32u(dict + k3);
+        int32_t v4 = cq_load_i32u(dict + k4), v5 = cq_load_i32u(dict + k5);
+        int32_t v6 = cq_load_i32u(dict + k6), v7 = cq_load_i32u(dict + k7);
 
-        /* Prefetch dictionary entries */
-        __builtin_prefetch(dict + vgetq_lane_u32(idx0, 0), 0, 0);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx0, 2), 0, 0);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx1, 0), 0, 0);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx1, 2), 0, 0);
-
-        /* Gather values - NEON doesn't have true gather, use scalar loads */
-        int32_t v0 = cq_load_i32u(dict + vgetq_lane_u32(idx0, 0));
-        int32_t v1 = cq_load_i32u(dict + vgetq_lane_u32(idx0, 1));
-        int32_t v2 = cq_load_i32u(dict + vgetq_lane_u32(idx0, 2));
-        int32_t v3 = cq_load_i32u(dict + vgetq_lane_u32(idx0, 3));
-        int32_t v4 = cq_load_i32u(dict + vgetq_lane_u32(idx1, 0));
-        int32_t v5 = cq_load_i32u(dict + vgetq_lane_u32(idx1, 1));
-        int32_t v6 = cq_load_i32u(dict + vgetq_lane_u32(idx1, 2));
-        int32_t v7 = cq_load_i32u(dict + vgetq_lane_u32(idx1, 3));
-
-        /* Store using NEON */
-        int32x4_t result0 = {v0, v1, v2, v3};
-        int32x4_t result1 = {v4, v5, v6, v7};
-        vst1q_s32(output + i, result0);
-        vst1q_s32(output + i + 4, result1);
+        output[i + 0] = v0; output[i + 1] = v1;
+        output[i + 2] = v2; output[i + 3] = v3;
+        output[i + 4] = v4; output[i + 5] = v5;
+        output[i + 6] = v6; output[i + 7] = v7;
     }
 
-    /* Handle remaining with prefetch */
-    for (; i + 4 <= count; i += 4) {
-        uint32x4_t idx = vld1q_u32(indices + i);
-        int32_t v0 = cq_load_i32u(dict + vgetq_lane_u32(idx, 0));
-        int32_t v1 = cq_load_i32u(dict + vgetq_lane_u32(idx, 1));
-        int32_t v2 = cq_load_i32u(dict + vgetq_lane_u32(idx, 2));
-        int32_t v3 = cq_load_i32u(dict + vgetq_lane_u32(idx, 3));
-
-        int32x4_t result = {v0, v1, v2, v3};
-        vst1q_s32(output + i, result);
-    }
-
-    /* Handle remaining */
     for (; i < count; i++) {
         output[i] = cq_load_i32u(dict + indices[i]);
     }
@@ -621,17 +637,16 @@ bool carquet_neon_checked_gather_i32(const int32_t* dict, int32_t dict_count,
                                       const uint32_t* indices, int64_t count,
                                       int32_t* output) {
     int64_t i = 0;
-    uint32x4_t max_index = vdupq_n_u32((uint32_t)dict_count - 1U);
+    const uint32_t limit = (uint32_t)dict_count;
 
-    for (; i + 8 <= count; i += 8) {
-        uint32x4_t idx0 = vld1q_u32(indices + i);
-        uint32x4_t idx1 = vld1q_u32(indices + i + 4);
+    for (; i + 16 <= count; i += 16) {
+        uint32x4_t m01 = vmaxq_u32(vld1q_u32(indices + i),      vld1q_u32(indices + i + 4));
+        uint32x4_t m23 = vmaxq_u32(vld1q_u32(indices + i + 8),  vld1q_u32(indices + i + 12));
 
-        if (vmaxvq_u32(idx0) > vgetq_lane_u32(max_index, 0) ||
-            vmaxvq_u32(idx1) > vgetq_lane_u32(max_index, 0)) {
-            for (int64_t j = i; j < i + 8; j++) {
+        if (CQ_NEON_UNLIKELY(vmaxvq_u32(vmaxq_u32(m01, m23)) >= limit)) {
+            for (int64_t j = i; j < i + 16; j++) {
                 uint32_t idx = indices[j];
-                if (idx >= (uint32_t)dict_count) {
+                if (idx >= limit) {
                     return false;
                 }
                 output[j] = cq_load_i32u(dict + idx);
@@ -639,53 +654,27 @@ bool carquet_neon_checked_gather_i32(const int32_t* dict, int32_t dict_count,
             continue;
         }
 
-        __builtin_prefetch(indices + i + 16, 0, 1);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx0, 0), 0, 0);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx0, 2), 0, 0);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx1, 0), 0, 0);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx1, 2), 0, 0);
+        for (int64_t j = i; j < i + 16; j += 8) {
+            uint32_t k0 = indices[j + 0], k1 = indices[j + 1];
+            uint32_t k2 = indices[j + 2], k3 = indices[j + 3];
+            uint32_t k4 = indices[j + 4], k5 = indices[j + 5];
+            uint32_t k6 = indices[j + 6], k7 = indices[j + 7];
 
-        int32x4_t result0 = {
-            cq_load_i32u(dict + vgetq_lane_u32(idx0, 0)),
-            cq_load_i32u(dict + vgetq_lane_u32(idx0, 1)),
-            cq_load_i32u(dict + vgetq_lane_u32(idx0, 2)),
-            cq_load_i32u(dict + vgetq_lane_u32(idx0, 3))
-        };
-        int32x4_t result1 = {
-            cq_load_i32u(dict + vgetq_lane_u32(idx1, 0)),
-            cq_load_i32u(dict + vgetq_lane_u32(idx1, 1)),
-            cq_load_i32u(dict + vgetq_lane_u32(idx1, 2)),
-            cq_load_i32u(dict + vgetq_lane_u32(idx1, 3))
-        };
-        vst1q_s32(output + i, result0);
-        vst1q_s32(output + i + 4, result1);
-    }
+            int32_t v0 = cq_load_i32u(dict + k0), v1 = cq_load_i32u(dict + k1);
+            int32_t v2 = cq_load_i32u(dict + k2), v3 = cq_load_i32u(dict + k3);
+            int32_t v4 = cq_load_i32u(dict + k4), v5 = cq_load_i32u(dict + k5);
+            int32_t v6 = cq_load_i32u(dict + k6), v7 = cq_load_i32u(dict + k7);
 
-    for (; i + 4 <= count; i += 4) {
-        uint32x4_t idx = vld1q_u32(indices + i);
-        if (vmaxvq_u32(idx) > vgetq_lane_u32(max_index, 0)) {
-            for (int64_t j = i; j < i + 4; j++) {
-                uint32_t lane = indices[j];
-                if (lane >= (uint32_t)dict_count) {
-                    return false;
-                }
-                output[j] = cq_load_i32u(dict + lane);
-            }
-            continue;
+            output[j + 0] = v0; output[j + 1] = v1;
+            output[j + 2] = v2; output[j + 3] = v3;
+            output[j + 4] = v4; output[j + 5] = v5;
+            output[j + 6] = v6; output[j + 7] = v7;
         }
-
-        int32x4_t result = {
-            cq_load_i32u(dict + vgetq_lane_u32(idx, 0)),
-            cq_load_i32u(dict + vgetq_lane_u32(idx, 1)),
-            cq_load_i32u(dict + vgetq_lane_u32(idx, 2)),
-            cq_load_i32u(dict + vgetq_lane_u32(idx, 3))
-        };
-        vst1q_s32(output + i, result);
     }
 
     for (; i < count; i++) {
         uint32_t idx = indices[i];
-        if (idx >= (uint32_t)dict_count) {
+        if (idx >= limit) {
             return false;
         }
         output[i] = cq_load_i32u(dict + idx);
@@ -695,34 +684,32 @@ bool carquet_neon_checked_gather_i32(const int32_t* dict, int32_t dict_count,
 }
 
 /**
- * Gather int64 values from dictionary using indices (NEON).
+ * Gather int64 values from dictionary using indices (NEON/ARM64).
  */
 void carquet_neon_gather_i64(const int64_t* dict, const uint32_t* indices,
                               int64_t count, int64_t* output) {
     int64_t i = 0;
 
-    /* Process 4 at a time with prefetching */
-    for (; i + 4 <= count; i += 4) {
-        __builtin_prefetch(indices + i + 8, 0, 1);
+    /* Stay in GPRs without software prfm (Apple Silicon's wide ROB and DMP
+     * hide L2 latency automatically) and load all 8 values before storing so
+     * alias checks do not serialize dict loads behind output stores. */
+    for (; i + 8 <= count; i += 8) {
+        uint32_t k0 = indices[i + 0], k1 = indices[i + 1];
+        uint32_t k2 = indices[i + 2], k3 = indices[i + 3];
+        uint32_t k4 = indices[i + 4], k5 = indices[i + 5];
+        uint32_t k6 = indices[i + 6], k7 = indices[i + 7];
 
-        uint32x4_t idx = vld1q_u32(indices + i);
+        int64_t v0 = cq_load_i64u(dict + k0), v1 = cq_load_i64u(dict + k1);
+        int64_t v2 = cq_load_i64u(dict + k2), v3 = cq_load_i64u(dict + k3);
+        int64_t v4 = cq_load_i64u(dict + k4), v5 = cq_load_i64u(dict + k5);
+        int64_t v6 = cq_load_i64u(dict + k6), v7 = cq_load_i64u(dict + k7);
 
-        /* Prefetch dictionary entries */
-        __builtin_prefetch(dict + vgetq_lane_u32(idx, 0), 0, 0);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx, 2), 0, 0);
-
-        int64_t v0 = cq_load_i64u(dict + vgetq_lane_u32(idx, 0));
-        int64_t v1 = cq_load_i64u(dict + vgetq_lane_u32(idx, 1));
-        int64_t v2 = cq_load_i64u(dict + vgetq_lane_u32(idx, 2));
-        int64_t v3 = cq_load_i64u(dict + vgetq_lane_u32(idx, 3));
-
-        int64x2_t result0 = {v0, v1};
-        int64x2_t result1 = {v2, v3};
-        vst1q_s64(output + i, result0);
-        vst1q_s64(output + i + 2, result1);
+        output[i + 0] = v0; output[i + 1] = v1;
+        output[i + 2] = v2; output[i + 3] = v3;
+        output[i + 4] = v4; output[i + 5] = v5;
+        output[i + 6] = v6; output[i + 7] = v7;
     }
 
-    /* Handle remaining */
     for (; i < count; i++) {
         output[i] = cq_load_i64u(dict + indices[i]);
     }
@@ -732,14 +719,15 @@ bool carquet_neon_checked_gather_i64(const int64_t* dict, int32_t dict_count,
                                       const uint32_t* indices, int64_t count,
                                       int64_t* output) {
     int64_t i = 0;
-    uint32x4_t max_index = vdupq_n_u32((uint32_t)dict_count - 1U);
+    const uint32_t limit = (uint32_t)dict_count;
 
-    for (; i + 4 <= count; i += 4) {
-        uint32x4_t idx = vld1q_u32(indices + i);
-        if (vmaxvq_u32(idx) > vgetq_lane_u32(max_index, 0)) {
-            for (int64_t j = i; j < i + 4; j++) {
+    for (; i + 16 <= count; i += 16) {
+        uint32x4_t m01 = vmaxq_u32(vld1q_u32(indices + i),      vld1q_u32(indices + i + 4));
+        uint32x4_t m23 = vmaxq_u32(vld1q_u32(indices + i + 8),  vld1q_u32(indices + i + 12));
+        if (CQ_NEON_UNLIKELY(vmaxvq_u32(vmaxq_u32(m01, m23)) >= limit)) {
+            for (int64_t j = i; j < i + 16; j++) {
                 uint32_t lane = indices[j];
-                if (lane >= (uint32_t)dict_count) {
+                if (lane >= limit) {
                     return false;
                 }
                 output[j] = cq_load_i64u(dict + lane);
@@ -747,20 +735,22 @@ bool carquet_neon_checked_gather_i64(const int64_t* dict, int32_t dict_count,
             continue;
         }
 
-        __builtin_prefetch(indices + i + 8, 0, 1);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx, 0), 0, 0);
-        __builtin_prefetch(dict + vgetq_lane_u32(idx, 2), 0, 0);
+        for (int64_t j = i; j < i + 16; j += 8) {
+            uint32_t k0 = indices[j + 0], k1 = indices[j + 1];
+            uint32_t k2 = indices[j + 2], k3 = indices[j + 3];
+            uint32_t k4 = indices[j + 4], k5 = indices[j + 5];
+            uint32_t k6 = indices[j + 6], k7 = indices[j + 7];
 
-        int64x2_t result0 = {
-            cq_load_i64u(dict + vgetq_lane_u32(idx, 0)),
-            cq_load_i64u(dict + vgetq_lane_u32(idx, 1))
-        };
-        int64x2_t result1 = {
-            cq_load_i64u(dict + vgetq_lane_u32(idx, 2)),
-            cq_load_i64u(dict + vgetq_lane_u32(idx, 3))
-        };
-        vst1q_s64(output + i, result0);
-        vst1q_s64(output + i + 2, result1);
+            int64_t v0 = cq_load_i64u(dict + k0), v1 = cq_load_i64u(dict + k1);
+            int64_t v2 = cq_load_i64u(dict + k2), v3 = cq_load_i64u(dict + k3);
+            int64_t v4 = cq_load_i64u(dict + k4), v5 = cq_load_i64u(dict + k5);
+            int64_t v6 = cq_load_i64u(dict + k6), v7 = cq_load_i64u(dict + k7);
+
+            output[j + 0] = v0; output[j + 1] = v1;
+            output[j + 2] = v2; output[j + 3] = v3;
+            output[j + 4] = v4; output[j + 5] = v5;
+            output[j + 6] = v6; output[j + 7] = v7;
+        }
     }
 
     for (; i < count; i++) {
@@ -1207,26 +1197,54 @@ int64_t carquet_neon_count_non_nulls(const int16_t* def_levels, int64_t count, i
 
     int16x8_t max_vec = vdupq_n_s16(max_def_level);
 
-    /* Process 8 int16_t values at a time */
-    for (; i + 8 <= count; i += 8) {
-        int16x8_t levels = vld1q_s16(def_levels + i);
-        uint16x8_t cmp = vceqq_s16(levels, max_vec);
+    /* Accumulate matches into four uint16x8_t vectors (vceqq_s16 yields 0xFFFF
+     * = -1 mod 65536 on match, so vsubq_u16 adds +1 per matching lane). Flush
+     * every <= 32768 iterations (1M elements) so 16-bit lanes never overflow. */
+    while (i + 32 <= count) {
+        int64_t chunk_end = count - ((count - i) & 31);
+        if (chunk_end - i > (int64_t)32768 * 32) {
+            chunk_end = i + (int64_t)32768 * 32;
+        }
+        uint16x8_t acc0 = vdupq_n_u16(0);
+        uint16x8_t acc1 = vdupq_n_u16(0);
+        uint16x8_t acc2 = vdupq_n_u16(0);
+        uint16x8_t acc3 = vdupq_n_u16(0);
 
-        /* Narrow to 8-bit: 0xFFFF -> 0xFF, 0x0000 -> 0x00 */
-        uint8x8_t narrow = vmovn_u16(cmp);
+        for (; i < chunk_end; i += 32) {
+            uint16x8_t c0 = vceqq_s16(vld1q_s16(def_levels + i), max_vec);
+            uint16x8_t c1 = vceqq_s16(vld1q_s16(def_levels + i + 8), max_vec);
+            uint16x8_t c2 = vceqq_s16(vld1q_s16(def_levels + i + 16), max_vec);
+            uint16x8_t c3 = vceqq_s16(vld1q_s16(def_levels + i + 24), max_vec);
+            acc0 = vsubq_u16(acc0, c0);
+            acc1 = vsubq_u16(acc1, c1);
+            acc2 = vsubq_u16(acc2, c2);
+            acc3 = vsubq_u16(acc3, c3);
+        }
 
-        /* AND with 1 to get 0 or 1 per lane */
-        uint8x8_t ones = vand_u8(narrow, vdup_n_u8(1));
-
-        /* Horizontal add all 8 values */
-        uint16x4_t sum16 = vpaddl_u8(ones);
-        uint32x2_t sum32 = vpaddl_u16(sum16);
-        uint64x1_t sum64 = vpaddl_u32(sum32);
-
-        non_null_count += vget_lane_u64(sum64, 0);
+        uint32x4_t sum32 = vaddq_u32(
+            vaddq_u32(vpaddlq_u16(acc0), vpaddlq_u16(acc1)),
+            vaddq_u32(vpaddlq_u16(acc2), vpaddlq_u16(acc3)));
+#if defined(__aarch64__)
+        non_null_count += (int64_t)vaddvq_u32(sum32);
+#else
+        uint64x2_t sum64 = vpaddlq_u32(sum32);
+        non_null_count += (int64_t)(vgetq_lane_u64(sum64, 0) + vgetq_lane_u64(sum64, 1));
+#endif
     }
 
-    /* Handle remaining */
+    if (i + 8 <= count) {
+        uint16x8_t acc = vdupq_n_u16(0);
+        for (; i + 8 <= count; i += 8) {
+            acc = vsubq_u16(acc, vceqq_s16(vld1q_s16(def_levels + i), max_vec));
+        }
+#if defined(__aarch64__)
+        non_null_count += (int64_t)vaddvq_u16(acc);
+#else
+        uint64x2_t sum64 = vpaddlq_u32(vpaddlq_u16(acc));
+        non_null_count += (int64_t)(vgetq_lane_u64(sum64, 0) + vgetq_lane_u64(sum64, 1));
+#endif
+    }
+
     for (; i < count; i++) {
         if (def_levels[i] == max_def_level) {
             non_null_count++;
@@ -1242,53 +1260,290 @@ int64_t carquet_neon_count_non_nulls(const int16_t* def_levels, int64_t count, i
  */
 void carquet_neon_build_null_bitmap(const int16_t* def_levels, int64_t count,
                                      int16_t max_def_level, uint8_t* null_bitmap) {
-    int64_t i = 0;
+    int64_t full_bytes = count / 8;
+    int64_t b = 0;
 
     int16x8_t max_vec = vdupq_n_s16(max_def_level);
 
-    /* Process 8 int16_t values -> 1 byte of bitmap */
-    int64_t full_bytes = count / 8;
-    for (int64_t b = 0; b < full_bytes; b++) {
-        int16x8_t levels = vld1q_s16(def_levels + b * 8);
+#if defined(__aarch64__)
+    static const uint8_t bit_weights16[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128
+    };
+    const uint8x16_t weights16 = vld1q_u8(bit_weights16);
 
-        /* levels == max_def means present */
-        uint16x8_t cmp = vceqq_s16(levels, max_vec);
+    /* Process 64 int16_t values -> 8 bitmap bytes per iteration via vpaddq_u8. */
+    for (; b + 8 <= full_bytes; b += 8) {
+        const int16_t* p = def_levels + b * 8;
+        uint16x8_t c0 = vceqq_s16(vld1q_s16(p), max_vec);
+        uint16x8_t c1 = vceqq_s16(vld1q_s16(p + 8), max_vec);
+        uint16x8_t c2 = vceqq_s16(vld1q_s16(p + 16), max_vec);
+        uint16x8_t c3 = vceqq_s16(vld1q_s16(p + 24), max_vec);
+        uint16x8_t c4 = vceqq_s16(vld1q_s16(p + 32), max_vec);
+        uint16x8_t c5 = vceqq_s16(vld1q_s16(p + 40), max_vec);
+        uint16x8_t c6 = vceqq_s16(vld1q_s16(p + 48), max_vec);
+        uint16x8_t c7 = vceqq_s16(vld1q_s16(p + 56), max_vec);
 
-        /* Extract one bit per lane to form a byte
-         * cmp has 0xFFFF for present, 0x0000 for null
-         * We need bit 0 from lane 0, bit 1 from lane 1, etc.
-         */
+        uint8x16_t w0 = vandq_u8(vmovn_high_u16(vmovn_u16(c0), c1), weights16);
+        uint8x16_t w1 = vandq_u8(vmovn_high_u16(vmovn_u16(c2), c3), weights16);
+        uint8x16_t w2 = vandq_u8(vmovn_high_u16(vmovn_u16(c4), c5), weights16);
+        uint8x16_t w3 = vandq_u8(vmovn_high_u16(vmovn_u16(c6), c7), weights16);
 
-        /* Narrow to 8-bit: 0xFFFF -> 0xFF, 0x0000 -> 0x00 */
-        uint8x8_t narrow = vmovn_u16(cmp);
+        uint8x16_t s = vpaddq_u8(vpaddq_u8(w0, w1), vpaddq_u8(w2, w3));
+        s = vpaddq_u8(s, s);
+        vst1_u8(null_bitmap + b, vget_low_u8(s));
+    }
+#endif
 
-        /* Use bit extraction pattern:
-         * Multiply each lane by its bit position weight and sum */
-        static const uint8_t bit_weights[8] = {1, 2, 4, 8, 16, 32, 64, 128};
-        uint8x8_t weights = vld1_u8(bit_weights);
+    static const uint8_t bit_weights[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x8_t weights = vld1_u8(bit_weights);
 
-        /* AND with weights (0xFF & weight = weight, 0x00 & weight = 0) */
-        uint8x8_t weighted = vand_u8(narrow, weights);
-
-        /* Horizontal add to get final byte */
+    for (; b < full_bytes; b++) {
+        uint16x8_t cmp = vceqq_s16(vld1q_s16(def_levels + b * 8), max_vec);
+        uint8x8_t weighted = vand_u8(vmovn_u16(cmp), weights);
         uint16x4_t sum16 = vpaddl_u8(weighted);
         uint32x2_t sum32 = vpaddl_u16(sum16);
         uint64x1_t sum64 = vpaddl_u32(sum32);
-
         null_bitmap[b] = (uint8_t)vget_lane_u64(sum64, 0);
-        i += 8;
     }
 
-    /* Handle remaining bits */
+    int64_t i = full_bytes * 8;
     if (i < count) {
         uint8_t present_bits = 0;
         for (int64_t j = 0; i + j < count && j < 8; j++) {
             if (def_levels[i + j] == max_def_level) {
-                present_bits |= (1 << j);
+                present_bits |= (uint8_t)(1u << j);
             }
         }
         null_bitmap[full_bytes] = present_bits;
     }
+}
+
+/* ============================================================================
+ * Nullable Bitmap Expand & Gather - AArch64 NEON Optimized
+ * ============================================================================
+ */
+
+static inline unsigned neon_bitmap_byte(const uint8_t* bm, int64_t pos) {
+    const uint8_t* p = bm + (pos >> 3);
+    unsigned sh = (unsigned)(pos & 7);
+    return sh ? (((unsigned)p[0] | ((unsigned)p[1] << 8)) >> sh) & 0xFFu : p[0];
+}
+
+static const uint8_t NEON_POPCNT4[16] = {
+    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
+};
+
+#if defined(__aarch64__)
+/* 16-entry TBL shuffle table for expanding 4 x 32-bit lanes by a 4-bit mask.
+ * Out-of-range byte index 0xFF outputs zero in AArch64 TBL. */
+#define N32_Z 0xFF, 0xFF, 0xFF, 0xFF
+#define N32_L(k) (uint8_t)((k)*4+0), (uint8_t)((k)*4+1), (uint8_t)((k)*4+2), (uint8_t)((k)*4+3)
+static const uint8_t NEON_EXPAND32_TBL[16][16] = {
+    { N32_Z,    N32_Z,    N32_Z,    N32_Z    }, /* 0000 */
+    { N32_L(0), N32_Z,    N32_Z,    N32_Z    }, /* 0001 */
+    { N32_Z,    N32_L(0), N32_Z,    N32_Z    }, /* 0010 */
+    { N32_L(0), N32_L(1), N32_Z,    N32_Z    }, /* 0011 */
+    { N32_Z,    N32_Z,    N32_L(0), N32_Z    }, /* 0100 */
+    { N32_L(0), N32_Z,    N32_L(1), N32_Z    }, /* 0101 */
+    { N32_Z,    N32_L(0), N32_L(1), N32_Z    }, /* 0110 */
+    { N32_L(0), N32_L(1), N32_L(2), N32_Z    }, /* 0111 */
+    { N32_Z,    N32_Z,    N32_Z,    N32_L(0) }, /* 1000 */
+    { N32_L(0), N32_Z,    N32_Z,    N32_L(1) }, /* 1001 */
+    { N32_Z,    N32_L(0), N32_Z,    N32_L(1) }, /* 1010 */
+    { N32_L(0), N32_L(1), N32_Z,    N32_L(2) }, /* 1011 */
+    { N32_Z,    N32_Z,    N32_L(0), N32_L(1) }, /* 1100 */
+    { N32_L(0), N32_Z,    N32_L(1), N32_L(2) }, /* 1101 */
+    { N32_Z,    N32_L(0), N32_L(1), N32_L(2) }, /* 1110 */
+    { N32_L(0), N32_L(1), N32_L(2), N32_L(3) }, /* 1111 */
+};
+#undef N32_L
+#undef N32_Z
+
+#define N64_Z 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+#define N64_L(k) (uint8_t)((k)*8+0), (uint8_t)((k)*8+1), (uint8_t)((k)*8+2), (uint8_t)((k)*8+3), \
+                 (uint8_t)((k)*8+4), (uint8_t)((k)*8+5), (uint8_t)((k)*8+6), (uint8_t)((k)*8+7)
+static const uint8_t NEON_EXPAND64_LO[4][16] = {
+    { N64_Z,    N64_Z    }, /* 00 */
+    { N64_L(0), N64_Z    }, /* 01 */
+    { N64_Z,    N64_L(0) }, /* 10 */
+    { N64_L(0), N64_L(1) }, /* 11 */
+};
+static const uint8_t NEON_EXPAND64_HI[16][16] = {
+    { N64_Z,    N64_Z    }, /* 0000 */
+    { N64_Z,    N64_Z    }, /* 0001 */
+    { N64_Z,    N64_Z    }, /* 0010 */
+    { N64_Z,    N64_Z    }, /* 0011 */
+    { N64_L(0), N64_Z    }, /* 0100 */
+    { N64_L(1), N64_Z    }, /* 0101 */
+    { N64_L(1), N64_Z    }, /* 0110 */
+    { N64_L(2), N64_Z    }, /* 0111 */
+    { N64_Z,    N64_L(0) }, /* 1000 */
+    { N64_Z,    N64_L(1) }, /* 1001 */
+    { N64_Z,    N64_L(1) }, /* 1010 */
+    { N64_Z,    N64_L(2) }, /* 1011 */
+    { N64_L(0), N64_L(1) }, /* 1100 */
+    { N64_L(1), N64_L(2) }, /* 1101 */
+    { N64_L(1), N64_L(2) }, /* 1110 */
+    { N64_L(2), N64_L(3) }, /* 1111 */
+};
+#undef N64_L
+#undef N64_Z
+#endif
+
+int64_t carquet_neon_expand_bits_32(uint32_t* dst, const uint8_t* src, int64_t ndense,
+                                    const uint8_t* bm, int64_t at, int64_t n,
+                                    int64_t* consumed) {
+#if defined(__aarch64__)
+    int64_t i = 0, k = 0;
+    for (; i + 8 <= n && k + 8 <= ndense; i += 8) {
+        unsigned bb = neon_bitmap_byte(bm, at + i);
+        unsigned lo = bb & 15u, hi = bb >> 4;
+        uint8x16_t s0 = vld1q_u8(src + (size_t)k * 4);
+        uint8x16_t o0 = vqtbl1q_u8(s0, vld1q_u8(NEON_EXPAND32_TBL[lo]));
+        k += NEON_POPCNT4[lo];
+        uint8x16_t s1 = vld1q_u8(src + (size_t)k * 4);
+        uint8x16_t o1 = vqtbl1q_u8(s1, vld1q_u8(NEON_EXPAND32_TBL[hi]));
+        k += NEON_POPCNT4[hi];
+        vst1q_u8((uint8_t*)(dst + i), o0);
+        vst1q_u8((uint8_t*)(dst + i + 4), o1);
+    }
+    *consumed = k;
+    return i;
+#else
+    (void)dst; (void)src; (void)ndense; (void)bm; (void)at; (void)n;
+    *consumed = 0;
+    return 0;
+#endif
+}
+
+int64_t carquet_neon_expand_bits_64(uint64_t* dst, const uint8_t* src, int64_t ndense,
+                                    const uint8_t* bm, int64_t at, int64_t n,
+                                    int64_t* consumed) {
+#if defined(__aarch64__)
+    int64_t i = 0, k = 0;
+    for (; i + 8 <= n && k + 8 <= ndense; i += 8) {
+        unsigned bb = neon_bitmap_byte(bm, at + i);
+        unsigned lo = bb & 15u, hi = bb >> 4;
+
+        uint8x16x2_t s0;
+        s0.val[0] = vld1q_u8(src + (size_t)k * 8);
+        s0.val[1] = vld1q_u8(src + (size_t)k * 8 + 16);
+        uint8x16_t o0 = vqtbl1q_u8(s0.val[0], vld1q_u8(NEON_EXPAND64_LO[lo & 3u]));
+        uint8x16_t o1 = vqtbl2q_u8(s0, vld1q_u8(NEON_EXPAND64_HI[lo]));
+        k += NEON_POPCNT4[lo];
+
+        uint8x16x2_t s1;
+        s1.val[0] = vld1q_u8(src + (size_t)k * 8);
+        s1.val[1] = vld1q_u8(src + (size_t)k * 8 + 16);
+        uint8x16_t o2 = vqtbl1q_u8(s1.val[0], vld1q_u8(NEON_EXPAND64_LO[hi & 3u]));
+        uint8x16_t o3 = vqtbl2q_u8(s1, vld1q_u8(NEON_EXPAND64_HI[hi]));
+        k += NEON_POPCNT4[hi];
+
+        vst1q_u8((uint8_t*)(dst + i), o0);
+        vst1q_u8((uint8_t*)(dst + i + 2), o1);
+        vst1q_u8((uint8_t*)(dst + i + 4), o2);
+        vst1q_u8((uint8_t*)(dst + i + 6), o3);
+    }
+    *consumed = k;
+    return i;
+#else
+    (void)dst; (void)src; (void)ndense; (void)bm; (void)at; (void)n;
+    *consumed = 0;
+    return 0;
+#endif
+}
+
+/* Prefix-rank offsets for a 4-bit mask: lane j gets popcount of lower bits. */
+static const uint8_t NEON_RANK4[16][4] = {
+    {0, 0, 0, 0}, {0, 1, 1, 1}, {0, 0, 1, 1}, {0, 1, 2, 2},
+    {0, 0, 0, 1}, {0, 1, 1, 2}, {0, 0, 1, 2}, {0, 1, 2, 3},
+    {0, 0, 0, 0}, {0, 1, 1, 1}, {0, 0, 1, 1}, {0, 1, 2, 2},
+    {0, 0, 0, 1}, {0, 1, 1, 2}, {0, 0, 1, 2}, {0, 1, 2, 3},
+};
+
+int64_t carquet_neon_gather_bits_32(uint32_t* dst, const void* dict,
+                                    const uint32_t* idx, int64_t nidx,
+                                    const uint8_t* bm, int64_t at, int64_t n,
+                                    int64_t* consumed) {
+    const uint8_t* dv = (const uint8_t*)dict;
+    int64_t i = 0, k = 0;
+    for (; i + 8 <= n && k + 8 <= nidx; i += 8) {
+        unsigned bb = neon_bitmap_byte(bm, at + i);
+        unsigned lo = bb & 15u, hi = bb >> 4;
+        const uint8_t* r0 = NEON_RANK4[lo];
+        const uint8_t* r1 = NEON_RANK4[hi];
+        int64_t k1 = k + NEON_POPCNT4[lo];
+
+        uint32_t idx0 = idx[k + r0[0]], idx1 = idx[k + r0[1]];
+        uint32_t idx2 = idx[k + r0[2]], idx3 = idx[k + r0[3]];
+        uint32_t idx4 = idx[k1 + r1[0]], idx5 = idx[k1 + r1[1]];
+        uint32_t idx6 = idx[k1 + r1[2]], idx7 = idx[k1 + r1[3]];
+
+        uint32_t v0, v1, v2, v3, v4, v5, v6, v7;
+        memcpy(&v0, dv + (size_t)idx0 * 4, 4);
+        memcpy(&v1, dv + (size_t)idx1 * 4, 4);
+        memcpy(&v2, dv + (size_t)idx2 * 4, 4);
+        memcpy(&v3, dv + (size_t)idx3 * 4, 4);
+        memcpy(&v4, dv + (size_t)idx4 * 4, 4);
+        memcpy(&v5, dv + (size_t)idx5 * 4, 4);
+        memcpy(&v6, dv + (size_t)idx6 * 4, 4);
+        memcpy(&v7, dv + (size_t)idx7 * 4, 4);
+
+        dst[i + 0] = (bb & 0x01u) ? v0 : 0u;
+        dst[i + 1] = (bb & 0x02u) ? v1 : 0u;
+        dst[i + 2] = (bb & 0x04u) ? v2 : 0u;
+        dst[i + 3] = (bb & 0x08u) ? v3 : 0u;
+        dst[i + 4] = (bb & 0x10u) ? v4 : 0u;
+        dst[i + 5] = (bb & 0x20u) ? v5 : 0u;
+        dst[i + 6] = (bb & 0x40u) ? v6 : 0u;
+        dst[i + 7] = (bb & 0x80u) ? v7 : 0u;
+        k = k1 + NEON_POPCNT4[hi];
+    }
+    *consumed = k;
+    return i;
+}
+
+int64_t carquet_neon_gather_bits_64(uint64_t* dst, const void* dict,
+                                    const uint32_t* idx, int64_t nidx,
+                                    const uint8_t* bm, int64_t at, int64_t n,
+                                    int64_t* consumed) {
+    const uint8_t* dv = (const uint8_t*)dict;
+    int64_t i = 0, k = 0;
+    for (; i + 8 <= n && k + 8 <= nidx; i += 8) {
+        unsigned bb = neon_bitmap_byte(bm, at + i);
+        unsigned lo = bb & 15u, hi = bb >> 4;
+        const uint8_t* r0 = NEON_RANK4[lo];
+        const uint8_t* r1 = NEON_RANK4[hi];
+        int64_t k1 = k + NEON_POPCNT4[lo];
+
+        uint32_t idx0 = idx[k + r0[0]], idx1 = idx[k + r0[1]];
+        uint32_t idx2 = idx[k + r0[2]], idx3 = idx[k + r0[3]];
+        uint32_t idx4 = idx[k1 + r1[0]], idx5 = idx[k1 + r1[1]];
+        uint32_t idx6 = idx[k1 + r1[2]], idx7 = idx[k1 + r1[3]];
+
+        uint64_t v0, v1, v2, v3, v4, v5, v6, v7;
+        memcpy(&v0, dv + (size_t)idx0 * 8, 8);
+        memcpy(&v1, dv + (size_t)idx1 * 8, 8);
+        memcpy(&v2, dv + (size_t)idx2 * 8, 8);
+        memcpy(&v3, dv + (size_t)idx3 * 8, 8);
+        memcpy(&v4, dv + (size_t)idx4 * 8, 8);
+        memcpy(&v5, dv + (size_t)idx5 * 8, 8);
+        memcpy(&v6, dv + (size_t)idx6 * 8, 8);
+        memcpy(&v7, dv + (size_t)idx7 * 8, 8);
+
+        dst[i + 0] = (bb & 0x01u) ? v0 : 0ULL;
+        dst[i + 1] = (bb & 0x02u) ? v1 : 0ULL;
+        dst[i + 2] = (bb & 0x04u) ? v2 : 0ULL;
+        dst[i + 3] = (bb & 0x08u) ? v3 : 0ULL;
+        dst[i + 4] = (bb & 0x10u) ? v4 : 0ULL;
+        dst[i + 5] = (bb & 0x20u) ? v5 : 0ULL;
+        dst[i + 6] = (bb & 0x40u) ? v6 : 0ULL;
+        dst[i + 7] = (bb & 0x80u) ? v7 : 0ULL;
+        k = k1 + NEON_POPCNT4[hi];
+    }
+    *consumed = k;
+    return i;
 }
 
 /**
@@ -1381,23 +1636,23 @@ void carquet_neon_minmax_i32(const int32_t* values, int64_t count,
                               int32_t* min_value, int32_t* max_value) {
     int32_t min_v = values[0];
     int32_t max_v = values[0];
-    int32x4_t min_vec = vdupq_n_s32(min_v);
-    int32x4_t max_vec = vdupq_n_s32(max_v);
+    int32x4_t mn0 = vdupq_n_s32(min_v), mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    int32x4_t mx0 = vdupq_n_s32(max_v), mx1 = mx0, mx2 = mx0, mx3 = mx0;
     int64_t i = 1;
 
-    /* Process 16 elements at a time (unrolled) */
     for (; i + 16 <= count; i += 16) {
         int32x4_t v0 = vld1q_s32(values + i);
         int32x4_t v1 = vld1q_s32(values + i + 4);
         int32x4_t v2 = vld1q_s32(values + i + 8);
         int32x4_t v3 = vld1q_s32(values + i + 12);
-        int32x4_t mn01 = vminq_s32(v0, v1);
-        int32x4_t mn23 = vminq_s32(v2, v3);
-        int32x4_t mx01 = vmaxq_s32(v0, v1);
-        int32x4_t mx23 = vmaxq_s32(v2, v3);
-        min_vec = vminq_s32(min_vec, vminq_s32(mn01, mn23));
-        max_vec = vmaxq_s32(max_vec, vmaxq_s32(mx01, mx23));
+        mn0 = vminq_s32(mn0, v0); mx0 = vmaxq_s32(mx0, v0);
+        mn1 = vminq_s32(mn1, v1); mx1 = vmaxq_s32(mx1, v1);
+        mn2 = vminq_s32(mn2, v2); mx2 = vmaxq_s32(mx2, v2);
+        mn3 = vminq_s32(mn3, v3); mx3 = vmaxq_s32(mx3, v3);
     }
+
+    int32x4_t min_vec = vminq_s32(vminq_s32(mn0, mn1), vminq_s32(mn2, mn3));
+    int32x4_t max_vec = vmaxq_s32(vmaxq_s32(mx0, mx1), vmaxq_s32(mx2, mx3));
 
     for (; i + 4 <= count; i += 4) {
         int32x4_t v = vld1q_s32(values + i);
@@ -1422,16 +1677,25 @@ void carquet_neon_minmax_i64(const int64_t* values, int64_t count,
                               int64_t* min_value, int64_t* max_value) {
     int64_t min_v = values[0];
     int64_t max_v = values[0];
-    int64x2_t min_vec = vdupq_n_s64(min_v);
-    int64x2_t max_vec = vdupq_n_s64(max_v);
+    int64x2_t mn0 = vdupq_n_s64(min_v), mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    int64x2_t mx0 = vdupq_n_s64(max_v), mx1 = mx0, mx2 = mx0, mx3 = mx0;
     int64_t i = 1;
 
-    for (; i + 4 <= count; i += 4) {
+    for (; i + 8 <= count; i += 8) {
         int64x2_t v0 = vld1q_s64(values + i);
         int64x2_t v1 = vld1q_s64(values + i + 2);
-        min_vec = carquet_neon_min_s64(min_vec, carquet_neon_min_s64(v0, v1));
-        max_vec = carquet_neon_max_s64(max_vec, carquet_neon_max_s64(v0, v1));
+        int64x2_t v2 = vld1q_s64(values + i + 4);
+        int64x2_t v3 = vld1q_s64(values + i + 6);
+        mn0 = carquet_neon_min_s64(mn0, v0); mx0 = carquet_neon_max_s64(mx0, v0);
+        mn1 = carquet_neon_min_s64(mn1, v1); mx1 = carquet_neon_max_s64(mx1, v1);
+        mn2 = carquet_neon_min_s64(mn2, v2); mx2 = carquet_neon_max_s64(mx2, v2);
+        mn3 = carquet_neon_min_s64(mn3, v3); mx3 = carquet_neon_max_s64(mx3, v3);
     }
+
+    int64x2_t min_vec = carquet_neon_min_s64(carquet_neon_min_s64(mn0, mn1),
+                                             carquet_neon_min_s64(mn2, mn3));
+    int64x2_t max_vec = carquet_neon_max_s64(carquet_neon_max_s64(mx0, mx1),
+                                             carquet_neon_max_s64(mx2, mx3));
 
     for (; i + 2 <= count; i += 2) {
         int64x2_t v = vld1q_s64(values + i);
@@ -1440,12 +1704,12 @@ void carquet_neon_minmax_i64(const int64_t* values, int64_t count,
     }
 
     /* Horizontal reduction via lane extract (no memory round-trip) */
-    int64_t mn0 = vgetq_lane_s64(min_vec, 0);
-    int64_t mn1 = vgetq_lane_s64(min_vec, 1);
-    int64_t mx0 = vgetq_lane_s64(max_vec, 0);
-    int64_t mx1 = vgetq_lane_s64(max_vec, 1);
-    min_v = mn0 < mn1 ? mn0 : mn1;
-    max_v = mx0 > mx1 ? mx0 : mx1;
+    int64_t mn_a = vgetq_lane_s64(min_vec, 0);
+    int64_t mn_b = vgetq_lane_s64(min_vec, 1);
+    int64_t mx_a = vgetq_lane_s64(max_vec, 0);
+    int64_t mx_b = vgetq_lane_s64(max_vec, 1);
+    min_v = mn_a < mn_b ? mn_a : mn_b;
+    max_v = mx_a > mx_b ? mx_a : mx_b;
 
     for (; i < count; i++) {
         if (values[i] < min_v) min_v = values[i];
@@ -1460,8 +1724,8 @@ void carquet_neon_minmax_float(const float* values, int64_t count,
                                 float* min_value, float* max_value) {
     float min_v = values[0];
     float max_v = values[0];
-    float32x4_t min_vec = vdupq_n_f32(min_v);
-    float32x4_t max_vec = vdupq_n_f32(max_v);
+    float32x4_t mn0 = vdupq_n_f32(min_v), mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    float32x4_t mx0 = vdupq_n_f32(max_v), mx1 = mx0, mx2 = mx0, mx3 = mx0;
     int64_t i = 1;
 
     for (; i + 16 <= count; i += 16) {
@@ -1469,13 +1733,14 @@ void carquet_neon_minmax_float(const float* values, int64_t count,
         float32x4_t v1 = vld1q_f32(values + i + 4);
         float32x4_t v2 = vld1q_f32(values + i + 8);
         float32x4_t v3 = vld1q_f32(values + i + 12);
-        float32x4_t mn01 = vminq_f32(v0, v1);
-        float32x4_t mn23 = vminq_f32(v2, v3);
-        float32x4_t mx01 = vmaxq_f32(v0, v1);
-        float32x4_t mx23 = vmaxq_f32(v2, v3);
-        min_vec = vminq_f32(min_vec, vminq_f32(mn01, mn23));
-        max_vec = vmaxq_f32(max_vec, vmaxq_f32(mx01, mx23));
+        mn0 = vminq_f32(mn0, v0); mx0 = vmaxq_f32(mx0, v0);
+        mn1 = vminq_f32(mn1, v1); mx1 = vmaxq_f32(mx1, v1);
+        mn2 = vminq_f32(mn2, v2); mx2 = vmaxq_f32(mx2, v2);
+        mn3 = vminq_f32(mn3, v3); mx3 = vmaxq_f32(mx3, v3);
     }
+
+    float32x4_t min_vec = vminq_f32(vminq_f32(mn0, mn1), vminq_f32(mn2, mn3));
+    float32x4_t max_vec = vmaxq_f32(vmaxq_f32(mx0, mx1), vmaxq_f32(mx2, mx3));
 
     for (; i + 4 <= count; i += 4) {
         float32x4_t v = vld1q_f32(values + i);
@@ -1500,16 +1765,23 @@ void carquet_neon_minmax_double(const double* values, int64_t count,
                                  double* min_value, double* max_value) {
     double min_v = values[0];
     double max_v = values[0];
-    float64x2_t min_vec = vdupq_n_f64(min_v);
-    float64x2_t max_vec = vdupq_n_f64(max_v);
+    float64x2_t mn0 = vdupq_n_f64(min_v), mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    float64x2_t mx0 = vdupq_n_f64(max_v), mx1 = mx0, mx2 = mx0, mx3 = mx0;
     int64_t i = 1;
 
-    for (; i + 4 <= count; i += 4) {
+    for (; i + 8 <= count; i += 8) {
         float64x2_t v0 = vld1q_f64(values + i);
         float64x2_t v1 = vld1q_f64(values + i + 2);
-        min_vec = vminq_f64(min_vec, vminq_f64(v0, v1));
-        max_vec = vmaxq_f64(max_vec, vmaxq_f64(v0, v1));
+        float64x2_t v2 = vld1q_f64(values + i + 4);
+        float64x2_t v3 = vld1q_f64(values + i + 6);
+        mn0 = vminq_f64(mn0, v0); mx0 = vmaxq_f64(mx0, v0);
+        mn1 = vminq_f64(mn1, v1); mx1 = vmaxq_f64(mx1, v1);
+        mn2 = vminq_f64(mn2, v2); mx2 = vmaxq_f64(mx2, v2);
+        mn3 = vminq_f64(mn3, v3); mx3 = vmaxq_f64(mx3, v3);
     }
+
+    float64x2_t min_vec = vminq_f64(vminq_f64(mn0, mn1), vminq_f64(mn2, mn3));
+    float64x2_t max_vec = vmaxq_f64(vmaxq_f64(mx0, mx1), vmaxq_f64(mx2, mx3));
 
     for (; i + 2 <= count; i += 2) {
         float64x2_t v = vld1q_f64(values + i);
@@ -1535,9 +1807,27 @@ void carquet_neon_copy_minmax_i32(const int32_t* values, int64_t count, int32_t*
                                    int32_t* min_value, int32_t* max_value) {
     int32_t min_v = values[0];
     int32_t max_v = values[0];
-    int32x4_t min_vec = vdupq_n_s32(min_v);
-    int32x4_t max_vec = vdupq_n_s32(max_v);
+    int32x4_t mn0 = vdupq_n_s32(min_v), mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    int32x4_t mx0 = vdupq_n_s32(max_v), mx1 = mx0, mx2 = mx0, mx3 = mx0;
     int64_t i = 0;
+
+    for (; i + 16 <= count; i += 16) {
+        int32x4_t v0 = vld1q_s32(values + i);
+        int32x4_t v1 = vld1q_s32(values + i + 4);
+        int32x4_t v2 = vld1q_s32(values + i + 8);
+        int32x4_t v3 = vld1q_s32(values + i + 12);
+        vst1q_s32(output + i, v0);
+        vst1q_s32(output + i + 4, v1);
+        vst1q_s32(output + i + 8, v2);
+        vst1q_s32(output + i + 12, v3);
+        mn0 = vminq_s32(mn0, v0); mx0 = vmaxq_s32(mx0, v0);
+        mn1 = vminq_s32(mn1, v1); mx1 = vmaxq_s32(mx1, v1);
+        mn2 = vminq_s32(mn2, v2); mx2 = vmaxq_s32(mx2, v2);
+        mn3 = vminq_s32(mn3, v3); mx3 = vmaxq_s32(mx3, v3);
+    }
+
+    int32x4_t min_vec = vminq_s32(vminq_s32(mn0, mn1), vminq_s32(mn2, mn3));
+    int32x4_t max_vec = vmaxq_s32(vmaxq_s32(mx0, mx1), vmaxq_s32(mx2, mx3));
 
     for (; i + 4 <= count; i += 4) {
         int32x4_t v = vld1q_s32(values + i);
@@ -1563,9 +1853,29 @@ void carquet_neon_copy_minmax_i64(const int64_t* values, int64_t count, int64_t*
                                    int64_t* min_value, int64_t* max_value) {
     int64_t min_v = values[0];
     int64_t max_v = values[0];
-    int64x2_t min_vec = vdupq_n_s64(min_v);
-    int64x2_t max_vec = vdupq_n_s64(max_v);
+    int64x2_t mn0 = vdupq_n_s64(min_v), mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    int64x2_t mx0 = vdupq_n_s64(max_v), mx1 = mx0, mx2 = mx0, mx3 = mx0;
     int64_t i = 0;
+
+    for (; i + 8 <= count; i += 8) {
+        int64x2_t v0 = vld1q_s64(values + i);
+        int64x2_t v1 = vld1q_s64(values + i + 2);
+        int64x2_t v2 = vld1q_s64(values + i + 4);
+        int64x2_t v3 = vld1q_s64(values + i + 6);
+        vst1q_s64(output + i, v0);
+        vst1q_s64(output + i + 2, v1);
+        vst1q_s64(output + i + 4, v2);
+        vst1q_s64(output + i + 6, v3);
+        mn0 = carquet_neon_min_s64(mn0, v0); mx0 = carquet_neon_max_s64(mx0, v0);
+        mn1 = carquet_neon_min_s64(mn1, v1); mx1 = carquet_neon_max_s64(mx1, v1);
+        mn2 = carquet_neon_min_s64(mn2, v2); mx2 = carquet_neon_max_s64(mx2, v2);
+        mn3 = carquet_neon_min_s64(mn3, v3); mx3 = carquet_neon_max_s64(mx3, v3);
+    }
+
+    int64x2_t min_vec = carquet_neon_min_s64(carquet_neon_min_s64(mn0, mn1),
+                                             carquet_neon_min_s64(mn2, mn3));
+    int64x2_t max_vec = carquet_neon_max_s64(carquet_neon_max_s64(mx0, mx1),
+                                             carquet_neon_max_s64(mx2, mx3));
 
     for (; i + 2 <= count; i += 2) {
         int64x2_t v = vld1q_s64(values + i);
@@ -1575,12 +1885,12 @@ void carquet_neon_copy_minmax_i64(const int64_t* values, int64_t count, int64_t*
     }
 
     {
-        int64_t mn0 = vgetq_lane_s64(min_vec, 0);
-        int64_t mn1 = vgetq_lane_s64(min_vec, 1);
-        int64_t mx0 = vgetq_lane_s64(max_vec, 0);
-        int64_t mx1 = vgetq_lane_s64(max_vec, 1);
-        min_v = mn0 < mn1 ? mn0 : mn1;
-        max_v = mx0 > mx1 ? mx0 : mx1;
+        int64_t mn_a = vgetq_lane_s64(min_vec, 0);
+        int64_t mn_b = vgetq_lane_s64(min_vec, 1);
+        int64_t mx_a = vgetq_lane_s64(max_vec, 0);
+        int64_t mx_b = vgetq_lane_s64(max_vec, 1);
+        min_v = mn_a < mn_b ? mn_a : mn_b;
+        max_v = mx_a > mx_b ? mx_a : mx_b;
     }
     for (; i < count; i++) {
         int64_t v = values[i];
@@ -1596,9 +1906,27 @@ void carquet_neon_copy_minmax_float(const float* values, int64_t count, float* o
                                      float* min_value, float* max_value) {
     float min_v = values[0];
     float max_v = values[0];
-    float32x4_t min_vec = vdupq_n_f32(min_v);
-    float32x4_t max_vec = vdupq_n_f32(max_v);
+    float32x4_t mn0 = vdupq_n_f32(min_v), mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    float32x4_t mx0 = vdupq_n_f32(max_v), mx1 = mx0, mx2 = mx0, mx3 = mx0;
     int64_t i = 0;
+
+    for (; i + 16 <= count; i += 16) {
+        float32x4_t v0 = vld1q_f32(values + i);
+        float32x4_t v1 = vld1q_f32(values + i + 4);
+        float32x4_t v2 = vld1q_f32(values + i + 8);
+        float32x4_t v3 = vld1q_f32(values + i + 12);
+        vst1q_f32(output + i, v0);
+        vst1q_f32(output + i + 4, v1);
+        vst1q_f32(output + i + 8, v2);
+        vst1q_f32(output + i + 12, v3);
+        mn0 = vminq_f32(mn0, v0); mx0 = vmaxq_f32(mx0, v0);
+        mn1 = vminq_f32(mn1, v1); mx1 = vmaxq_f32(mx1, v1);
+        mn2 = vminq_f32(mn2, v2); mx2 = vmaxq_f32(mx2, v2);
+        mn3 = vminq_f32(mn3, v3); mx3 = vmaxq_f32(mx3, v3);
+    }
+
+    float32x4_t min_vec = vminq_f32(vminq_f32(mn0, mn1), vminq_f32(mn2, mn3));
+    float32x4_t max_vec = vmaxq_f32(vmaxq_f32(mx0, mx1), vmaxq_f32(mx2, mx3));
 
     for (; i + 4 <= count; i += 4) {
         float32x4_t v = vld1q_f32(values + i);
@@ -1624,9 +1952,27 @@ void carquet_neon_copy_minmax_double(const double* values, int64_t count, double
                                       double* min_value, double* max_value) {
     double min_v = values[0];
     double max_v = values[0];
-    float64x2_t min_vec = vdupq_n_f64(min_v);
-    float64x2_t max_vec = vdupq_n_f64(max_v);
+    float64x2_t mn0 = vdupq_n_f64(min_v), mn1 = mn0, mn2 = mn0, mn3 = mn0;
+    float64x2_t mx0 = vdupq_n_f64(max_v), mx1 = mx0, mx2 = mx0, mx3 = mx0;
     int64_t i = 0;
+
+    for (; i + 8 <= count; i += 8) {
+        float64x2_t v0 = vld1q_f64(values + i);
+        float64x2_t v1 = vld1q_f64(values + i + 2);
+        float64x2_t v2 = vld1q_f64(values + i + 4);
+        float64x2_t v3 = vld1q_f64(values + i + 6);
+        vst1q_f64(output + i, v0);
+        vst1q_f64(output + i + 2, v1);
+        vst1q_f64(output + i + 4, v2);
+        vst1q_f64(output + i + 6, v3);
+        mn0 = vminq_f64(mn0, v0); mx0 = vmaxq_f64(mx0, v0);
+        mn1 = vminq_f64(mn1, v1); mx1 = vmaxq_f64(mx1, v1);
+        mn2 = vminq_f64(mn2, v2); mx2 = vmaxq_f64(mx2, v2);
+        mn3 = vminq_f64(mn3, v3); mx3 = vmaxq_f64(mx3, v3);
+    }
+
+    float64x2_t min_vec = vminq_f64(vminq_f64(mn0, mn1), vminq_f64(mn2, mn3));
+    float64x2_t max_vec = vmaxq_f64(vmaxq_f64(mx0, mx1), vmaxq_f64(mx2, mx3));
 
     for (; i + 2 <= count; i += 2) {
         float64x2_t v = vld1q_f64(values + i);

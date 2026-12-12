@@ -10,6 +10,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 /* SIMD dispatch for optimized level fill (AVX2/AVX-512/NEON/SVE) */
 extern void carquet_dispatch_fill_def_levels(int16_t* def_levels, int64_t count, int16_t value);
 /* SIMD dispatch: pack 0/1 levels into a bit array (1-bit level encoder) */
@@ -746,58 +750,6 @@ int64_t carquet_rle_decode_levels(
     return count;
 }
 
-/* Set bits [at, at + n) of `bm` (n > 0). Touches only the bytes covering
- * the range. */
-static void bitmap_set_range(uint8_t* bm, int64_t at, int64_t n) {
-    int64_t end = at + n;
-    int64_t first = at >> 3;
-    int64_t last = (end - 1) >> 3;
-    uint8_t head = (uint8_t)(0xFFu << (at & 7));
-    uint8_t tail = (uint8_t)(0xFFu >> (7 - ((end - 1) & 7)));
-    if (first == last) {
-        bm[first] |= (uint8_t)(head & tail);
-        return;
-    }
-    bm[first] |= head;
-    if (last - first > 1) {
-        memset(bm + first + 1, 0xFF, (size_t)(last - first - 1));
-    }
-    bm[last] |= tail;
-}
-
-/* Append the first `n` bits of `src` (LSB first) to `bm` at bit `at`, whose
- * bits from `at` on are still zero. Reads ceil(n/8) bytes of `src` and
- * writes only the bytes of `bm` covering [at, at + n). */
-static void bitmap_append(uint8_t* bm, int64_t at, const uint8_t* src, int64_t n) {
-    uint8_t* d = bm + (at >> 3);
-    unsigned sh = (unsigned)(at & 7);
-    if (sh == 0) {
-        size_t full = (size_t)(n >> 3);
-        memcpy(d, src, full);
-        if (n & 7) d[full] = (uint8_t)(src[full] & ((1u << (n & 7)) - 1));
-        return;
-    }
-    int64_t i = 0;
-    /* d[0] keeps its low sh bits; a full word's top sh bits land in d[8],
-     * which is inside the range because all 64 source bits are. */
-    for (; n - i >= 64; i += 64, src += 8, d += 8) {
-        uint64_t w = carquet_read_u64_le(src);
-        carquet_write_u64_le(d, carquet_read_u64_le(d) | (w << sh));
-        d[8] = (uint8_t)(w >> (64 - sh));
-    }
-    for (; n - i >= 8; i += 8, src++, d++) {
-        unsigned b = *src;
-        d[0] |= (uint8_t)(b << sh);
-        d[1] = (uint8_t)(b >> (8 - sh));
-    }
-    if (n - i > 0) {
-        unsigned r = (unsigned)(n - i);
-        unsigned b = *src & ((1u << r) - 1);
-        d[0] |= (uint8_t)(b << sh);
-        if (sh + r > 8) d[1] = (uint8_t)(b >> (8 - sh));
-    }
-}
-
 int64_t carquet_rle_decode_to_bitmap(
     const uint8_t* input,
     size_t input_size,
@@ -810,14 +762,18 @@ int64_t carquet_rle_decode_to_bitmap(
         return 0;
     }
 
-    /* Pre-clear the bitmap and its 8 slack bytes: every run is then OR-ed
-     * in, and a short one as a single 64-bit read-modify-write at the byte
-     * holding its first bit (which the slack keeps inside the buffer). */
     size_t bitmap_bytes = ((size_t)max_values + 7) / 8;
-    memset(bitmap, 0, bitmap_bytes + 8);
-
     size_t pos = 0;
     int64_t count = 0;
+    int64_t nn = 0;
+
+    /* Accumulate bits in a 64-bit register and flush full 8-byte words to
+     * `bitmap`. This avoids unaligned read-modify-write store-forwarding
+     * stalls on short runs, skips pre-clearing the full bitmap, and counts
+     * non-nulls on the fly without a second pass. */
+    uint8_t* wp = bitmap;
+    uint64_t acc = 0;
+    unsigned bit = 0;
 
     /* Same stream walk as carquet_rle_decode_levels at bit_width 1 (so the
      * two agree on every input, truncated ones included): a bit-packed
@@ -842,8 +798,6 @@ int64_t carquet_rle_decode_to_bitmap(
             if (!varint_ok) break;
         }
         int64_t room = max_values - count;
-        uint8_t* d = bitmap + (count >> 3);
-        unsigned sh = (unsigned)(count & 7);
 
         if ((header & 1) == 0) {
             int64_t run = (int64_t)(header >> 1);
@@ -851,13 +805,39 @@ int64_t carquet_rle_decode_to_bitmap(
             if (pos >= input_size) break;
             uint64_t value = input[pos++] & 1u;
             if (run > room) run = room;
-            if (run + (int64_t)sh <= 64) {
-                uint64_t m = (run == 64 ? ~(uint64_t)0 : (((uint64_t)1 << run) - 1)) << sh;
-                carquet_write_u64_le(d, carquet_read_u64_le(d) | (m & ((uint64_t)0 - value)));
-            } else if (value) {
-                bitmap_set_range(bitmap, count, run);
-            }
             count += run;
+            if (value) nn += run;
+
+            if ((int64_t)bit + run < 64) {
+                if (value) {
+                    acc |= (((uint64_t)1 << run) - 1) << bit;
+                }
+                bit += (unsigned)run;
+            } else {
+                unsigned fill = 64 - bit;
+                if (value) {
+                    acc |= (~(uint64_t)0) << bit;
+                }
+                carquet_write_u64_le(wp, acc);
+                wp += 8;
+                run -= fill;
+
+                uint64_t full_word = (uint64_t)0 - value;
+                if (run >= 256) {
+                    size_t full_bytes = (size_t)(run >> 6) * 8;
+                    memset(wp, value ? 0xFF : 0x00, full_bytes);
+                    wp += full_bytes;
+                    run &= 63;
+                } else {
+                    while (run >= 64) {
+                        carquet_write_u64_le(wp, full_word);
+                        wp += 8;
+                        run -= 64;
+                    }
+                }
+                acc = (run > 0 && value) ? (((uint64_t)1 << run) - 1) : 0;
+                bit = (unsigned)run;
+            }
         } else {
             size_t num_groups = (size_t)(header >> 1);
             if (num_groups == 0) continue;
@@ -867,26 +847,69 @@ int64_t carquet_rle_decode_to_bitmap(
             if (num_groups > avail) num_groups = avail;
             int64_t vals = (int64_t)num_groups * 8;
             if (vals > room) vals = room;
-            if (vals <= 56 && avail >= 8) {
-                uint64_t v = carquet_read_u64_le(input + pos) & (((uint64_t)1 << vals) - 1);
-                carquet_write_u64_le(d, carquet_read_u64_le(d) | (v << sh));
-            } else {
-                bitmap_append(bitmap, count, input + pos, vals);
-            }
+            const uint8_t* src = input + pos;
             pos += num_groups;
             count += vals;
+
+            if (bit == 0) {
+                while (vals >= 64) {
+                    uint64_t w = carquet_read_u64_le(src);
+                    carquet_write_u64_le(wp, w);
+                    if (non_null_count) nn += carquet_popcount64(w);
+                    src += 8;
+                    wp += 8;
+                    vals -= 64;
+                }
+            } else {
+                unsigned inv = 64 - bit;
+                while (vals >= 64) {
+                    uint64_t w = carquet_read_u64_le(src);
+                    if (non_null_count) nn += carquet_popcount64(w);
+                    carquet_write_u64_le(wp, acc | (w << bit));
+                    acc = w >> inv;
+                    src += 8;
+                    wp += 8;
+                    vals -= 64;
+                }
+            }
+
+            if (vals > 0) {
+                uint64_t w = 0;
+                size_t rem_avail = (size_t)((input + input_size) - src);
+                if (rem_avail >= 8) {
+                    w = carquet_read_u64_le(src);
+                } else {
+                    size_t nb = ((size_t)vals + 7) >> 3;
+                    if (nb > rem_avail) nb = rem_avail;
+                    for (size_t j = 0; j < nb; j++) {
+                        w |= (uint64_t)src[j] << (j * 8);
+                    }
+                }
+                w &= ((uint64_t)1 << vals) - 1;
+                if (non_null_count) nn += carquet_popcount64(w);
+                acc |= w << bit;
+                unsigned nb = bit + (unsigned)vals;
+                if (nb >= 64) {
+                    carquet_write_u64_le(wp, acc);
+                    wp += 8;
+                    acc = w >> (64 - bit);
+                    bit = nb - 64;
+                } else {
+                    bit = nb;
+                }
+            }
         }
     }
 
-    if (non_null_count) {
-        /* Bits past `count` are still zero. */
-        size_t used = (size_t)((count + 7) / 8);
-        size_t b = 0;
-        int64_t nn = 0;
-        for (; b + 8 <= used; b += 8) nn += carquet_popcount64(carquet_read_u64_le(bitmap + b));
-        for (; b < used; b++) nn += carquet_popcount32(bitmap[b]);
-        *non_null_count = nn;
+    /* Flush final partial word and ensure remaining slack bytes are zero. */
+    carquet_write_u64_le(wp, acc);
+    size_t written = (size_t)(wp - bitmap) + 8;
+    size_t total = bitmap_bytes + 8;
+    if (written < total) {
+        memset(bitmap + written, 0, total - written);
     }
+
+    if (non_null_count) *non_null_count = nn;
     return count;
 }
 
@@ -1022,15 +1045,16 @@ static bool rle_sink_grow(rle_sink_t* s, size_t n) {
     return true;
 }
 
-static bool rle_sink_init(rle_sink_t* s, carquet_buffer_t* buf) {
+static bool rle_sink_init_cap(rle_sink_t* s, carquet_buffer_t* buf, size_t extra) {
     s->buf = buf;
     s->status = CARQUET_OK;
     size_t size = buf->size;
-    if (size > SIZE_MAX - 64) {
+    if (extra < 64) extra = 64;
+    if (size > SIZE_MAX - extra) {
         s->status = CARQUET_ERROR_OUT_OF_MEMORY;
         return false;
     }
-    carquet_status_t st = carquet_buffer_reserve(buf, size + 64);
+    carquet_status_t st = carquet_buffer_reserve(buf, size + extra);
     if (st != CARQUET_OK) {
         s->status = st;
         return false;
@@ -1086,6 +1110,44 @@ static inline void rle_sink_run(rle_sink_t* s, uint32_t value, int64_t count, in
  * visited in order, so the first long run found is the first one. */
 static int64_t find_long_u32(const uint32_t* x, int64_t i, int64_t n, int64_t* run_end) {
     int64_t b = (i + 3) & ~(int64_t)3;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    while (b + 16 <= n) {
+        uint32x4_t v0 = vld1q_u32(x + b);
+        uint32x4_t v1 = vld1q_u32(x + b + 4);
+        uint32x4_t v2 = vld1q_u32(x + b + 8);
+        uint32x4_t v3 = vld1q_u32(x + b + 12);
+        uint32x4_t e0 = vceqq_u32(v0, vdupq_laneq_u32(v0, 0));
+        uint32x4_t e1 = vceqq_u32(v1, vdupq_laneq_u32(v1, 0));
+        uint32x4_t e2 = vceqq_u32(v2, vdupq_laneq_u32(v2, 0));
+        uint32x4_t e3 = vceqq_u32(v3, vdupq_laneq_u32(v3, 0));
+        uint32x4_t uniform = vpminq_u32(vpminq_u32(e0, e1), vpminq_u32(e2, e3));
+        if (vmaxvq_u32(uniform) == 0) {
+            b += 16;
+            continue;
+        }
+        for (int64_t k = 0; k < 16; k += 4) {
+            int64_t blk = b + k;
+            uint32_t v = x[blk];
+            if (((x[blk + 1] ^ v) | (x[blk + 2] ^ v) | (x[blk + 3] ^ v)) != 0) continue;
+            int64_t p = blk;
+            while (p > i && x[p - 1] == v) p--;
+            int64_t e = blk + 4;
+            uint64_t pattern = ((uint64_t)v << 32) | v;
+            while (e + 2 <= n) {
+                uint64_t w;
+                memcpy(&w, x + e, sizeof(w));
+                if (w != pattern) break;
+                e += 2;
+            }
+            while (e < n && x[e] == v) e++;
+            if (e - p >= 8) {
+                *run_end = e;
+                return p;
+            }
+        }
+        b += 16;
+    }
+#endif
     for (; b + 4 <= n; b += 4) {
         uint32_t v = x[b];
         if (((x[b + 1] ^ v) | (x[b + 2] ^ v) | (x[b + 3] ^ v)) != 0) continue;
@@ -1106,22 +1168,6 @@ static int64_t find_long_u32(const uint32_t* x, int64_t i, int64_t n, int64_t* r
         }
     }
     return n;
-}
-
-/* Pack one group of 8 values: the bytes of carquet_bitpack8_32. For widths
- * up to 8 the group is assembled in one 64-bit word and stored whole (8
- * bytes, so the caller leaves 8 bytes of slack). */
-static inline void rle_pack8_u32(const uint32_t* v, int bw, uint8_t* out) {
-    if (bw <= 8) {
-        uint32_t mask = (1u << bw) - 1u;
-        uint64_t acc = 0;
-        for (int k = 0; k < 8; k++) {
-            acc |= (uint64_t)(v[k] & mask) << (k * bw);
-        }
-        carquet_write_u64_le(out, acc);
-    } else {
-        carquet_bitpack8_32(v, bw, out);
-    }
 }
 
 /* The last t (< 8) values of a stretch: one RLE run per maximal sub-run. */
@@ -1149,14 +1195,9 @@ static void emit_stretch_u32(rle_sink_t* s, const uint32_t* x, int64_t len, int 
         uint8_t* p = s->p;
         *p++ = (uint8_t)((g << 1) | 1);
         if (bw > 0) {
-            for (int k = 0; k < g; k++) {
-                rle_pack8_u32(x, bw, p);
-                x += 8;
-                p += bw;
-            }
-        } else {
-            x += 8 * g;
+            p += carquet_bitpack_32(x, (size_t)g * 8, bw, p);
         }
+        x += (int64_t)g * 8;
         s->p = p;
         groups -= g;
     }
@@ -1166,18 +1207,19 @@ static void emit_stretch_u32(rle_sink_t* s, const uint32_t* x, int64_t len, int 
 static carquet_status_t encode_all_batch(
     const uint32_t* x, int64_t n, int bw, carquet_buffer_t* output) {
     rle_sink_t s;
-    if (!rle_sink_init(&s, output)) return s.status;
+    size_t est = (bw > 0) ? (((size_t)n * (size_t)bw) >> 3) + ((size_t)n >> 8) + 128 : 128;
+    if (!rle_sink_init_cap(&s, output, est)) return s.status;
     int vb = rle_value_bytes(bw);
     int64_t start = 0;
     while (s.status == CARQUET_OK) {
         int64_t e = n;
         int64_t q = find_long_u32(x, start, n, &e);
         if (q >= n) break;
-        emit_stretch_u32(&s, x + start, q - start, bw, vb);
+        if (q > start) emit_stretch_u32(&s, x + start, q - start, bw, vb);
         rle_sink_run(&s, x[q], e - q, vb);
         start = e;
     }
-    emit_stretch_u32(&s, x + start, n - start, bw, vb);
+    if (n > start) emit_stretch_u32(&s, x + start, n - start, bw, vb);
     return rle_sink_finish(&s);
 }
 
@@ -1201,7 +1243,13 @@ static inline uint64_t rle_bits_at(const uint64_t* w, int64_t pos) {
  * row, which m keeps (m = e[k..k+6] all set). */
 static int64_t find_long_bits(const uint64_t* w, int64_t i, int64_t n) {
     while (i + 8 <= n) {
-        uint64_t e = ~(rle_bits_at(w, i) ^ rle_bits_at(w, i + 1));
+        int64_t k = i >> 6;
+        unsigned sh = (unsigned)(i & 63);
+        uint64_t lo = w[k];
+        uint64_t hi = w[k + 1];
+        uint64_t b0 = sh ? ((lo >> sh) | (hi << (64 - sh))) : lo;
+        uint64_t b1 = (b0 >> 1) | (((hi >> sh) & 1ULL) << 63);
+        uint64_t e = ~(b0 ^ b1);
         int64_t lim = n - 1 - i;            /* comparable pairs, >= 7 */
         if (lim < 64) {
             e &= (1ULL << lim) - 1;
@@ -1231,55 +1279,335 @@ static int64_t run_end_bits(const uint64_t* w, int64_t p, int64_t n, uint32_t v)
     return n;
 }
 
-static void emit_stretch_bits(rle_sink_t* s, const uint64_t* w, int64_t pos, int64_t end) {
-    int64_t groups = (end - pos) >> 3;
-    while (groups > 0) {
-        int g = groups > 63 ? 63 : (int)groups;
-        if (!rle_sink_need(s, (size_t)g + 9)) return;
-        uint8_t* p = s->p;
-        *p++ = (uint8_t)((g << 1) | 1);
-        for (int k = 0; k < g; k += 8) {
-            carquet_write_u64_le(p + k, rle_bits_at(w, pos + 8 * (int64_t)k));
+/* Precomputed RLE encoding for 1..7 trailing 1-bit levels.
+ * Indexed by key = bits | (1u << t), where 1 <= t <= 7 and bits < (1u << t).
+ * Each entry holds up to 14 output bytes padded to 16 for a single branchless copy. */
+static const uint8_t RLE_TAIL1_LEN[256] = {
+     0,  0,  2,  2,  2,  4,  4,  2,  2,  4,  6,  4,  4,  6,  4,  2,
+     2,  4,  6,  4,  6,  8,  6,  4,  4,  6,  8,  6,  4,  6,  4,  2,
+     2,  4,  6,  4,  6,  8,  6,  4,  6,  8, 10,  8,  6,  8,  6,  4,
+     4,  6,  8,  6,  8, 10,  8,  6,  4,  6,  8,  6,  4,  6,  4,  2,
+     2,  4,  6,  4,  6,  8,  6,  4,  6,  8, 10,  8,  6,  8,  6,  4,
+     6,  8, 10,  8, 10, 12, 10,  8,  6,  8, 10,  8,  6,  8,  6,  4,
+     4,  6,  8,  6,  8, 10,  8,  6,  8, 10, 12, 10,  8, 10,  8,  6,
+     4,  6,  8,  6,  8, 10,  8,  6,  4,  6,  8,  6,  4,  6,  4,  2,
+     2,  4,  6,  4,  6,  8,  6,  4,  6,  8, 10,  8,  6,  8,  6,  4,
+     6,  8, 10,  8, 10, 12, 10,  8,  6,  8, 10,  8,  6,  8,  6,  4,
+     6,  8, 10,  8, 10, 12, 10,  8, 10, 12, 14, 12, 10, 12, 10,  8,
+     6,  8, 10,  8, 10, 12, 10,  8,  6,  8, 10,  8,  6,  8,  6,  4,
+     4,  6,  8,  6,  8, 10,  8,  6,  8, 10, 12, 10,  8, 10,  8,  6,
+     8, 10, 12, 10, 12, 14, 12, 10,  8, 10, 12, 10,  8, 10,  8,  6,
+     4,  6,  8,  6,  8, 10,  8,  6,  8, 10, 12, 10,  8, 10,  8,  6,
+     4,  6,  8,  6,  8, 10,  8,  6,  4,  6,  8,  6,  4,  6,  4,  2,
+};
+
+static const uint8_t RLE_TAIL1_DATA[256][16] = {
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 6, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 6, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1,10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 4, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 4, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 6, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 6, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 4, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 4, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 6, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 6, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 8, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {10, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {10, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 8, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 6, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 6, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 4, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 4, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 6, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 6, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 4, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 4, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0,10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1,12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1,10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1,10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 2, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 2, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 2, 1, 6, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 2, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 4, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 4, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 6, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 6, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 4, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 4, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 2, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 4, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 2, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 2, 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 4, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 4, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 4, 1, 4, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 4, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 6, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 6, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 8, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {10, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {10, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 8, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 6, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 6, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 4, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 4, 0, 2, 1, 2, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 4, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 4, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 2, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 2, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 2, 0, 0, 0},
+    { 4, 1, 2, 0, 2, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0},
+    { 4, 0, 4, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 4, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0},
+    { 2, 0, 6, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 1, 2, 0, 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 6, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 4, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 4, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 2, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 2, 0, 4, 1, 2, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 2, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 2, 0, 4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 6, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 6, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 6, 1, 2, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 6, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 8, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 8, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0,10, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {12, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {12, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1,10, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 8, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 8, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 6, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 6, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 6, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 6, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 2, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 2, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 2, 1, 4, 0, 2, 1, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 2, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 4, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 4, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 6, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 1, 4, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 6, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 4, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0},
+    { 4, 1, 4, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 0, 0},
+    { 2, 0, 4, 1, 2, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0},
+    { 6, 1, 2, 0, 2, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 4, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 4, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 4, 1, 2, 0, 2, 1, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 4, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 6, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 6, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 8, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    {10, 1, 2, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {10, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 8, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 6, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 6, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 4, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 4, 0, 4, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 4, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 4, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 2, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 2, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 2, 1, 2, 0, 4, 1, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 2, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 4, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 4, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 6, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 1, 2, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 8, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 6, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 4, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 4, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0, 2, 1, 2, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0, 2, 1, 2, 0, 6, 1, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 4, 1, 2, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 1, 2, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 6, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 4, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0, 2, 1, 2, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 1, 2, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 4, 0,10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 1, 2, 0,10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    { 2, 0,12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {14, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+};
+
+static inline void emit_stretch_bits(rle_sink_t* s, const uint64_t* w, int64_t pos, int64_t end) {
+    int64_t len = end - pos;
+    if (len >= 8) {
+        int64_t groups = len >> 3;
+        while (groups > 0) {
+            int g = groups > 63 ? 63 : (int)groups;
+            if (!rle_sink_need(s, (size_t)g + 9)) return;
+            uint8_t* p = s->p;
+            *p++ = (uint8_t)((g << 1) | 1);
+            for (int k = 0; k < g; k += 8) {
+                carquet_write_u64_le(p + k, rle_bits_at(w, pos + 8 * (int64_t)k));
+            }
+            s->p = p + g;
+            pos += 8 * (int64_t)g;
+            groups -= g;
         }
-        s->p = p + g;
-        pos += 8 * (int64_t)g;
-        groups -= g;
     }
     int t = (int)(end - pos);
     if (t == 0 || !rle_sink_need(s, 16)) return;
-    /* Tail runs: each run ends at the first bit differing from its value,
-     * or at the sentinel bit t. */
-    uint32_t bits = (uint32_t)rle_bits_at(w, pos) & ((1u << t) - 1u);
-    uint32_t sentinel = 1u << t;
-    uint8_t* p = s->p;
-    int j = 0;
-    while (j < t) {
-        uint32_t v = (bits >> j) & 1u;
-        uint32_t diff = ((bits ^ (0u - v)) | sentinel) >> j;
-        int r = carquet_ctz32(diff);
-        p[0] = (uint8_t)(r << 1);
-        p[1] = (uint8_t)v;
-        p += 2;
-        j += r;
-    }
-    s->p = p;
+    uint32_t key = ((uint32_t)rle_bits_at(w, pos) & ((1u << t) - 1u)) | (1u << t);
+    memcpy(s->p, RLE_TAIL1_DATA[key], 16);
+    s->p += RLE_TAIL1_LEN[key];
 }
 
 static carquet_status_t encode_bits_batch(
     const uint64_t* w, int64_t n, carquet_buffer_t* output) {
     rle_sink_t s;
-    if (!rle_sink_init(&s, output)) return s.status;
+    size_t est = (size_t)(n >> 2) + 128;
+    if (!rle_sink_init_cap(&s, output, est)) return s.status;
     int64_t start = 0;
     while (s.status == CARQUET_OK) {
         int64_t q = find_long_bits(w, start, n);
         if (q >= n) break;
         uint32_t v = (uint32_t)(w[q >> 6] >> (q & 63)) & 1u;
         int64_t e = run_end_bits(w, q + 8, n, v);
-        emit_stretch_bits(&s, w, start, q);
-        rle_sink_run(&s, v, e - q, 1);
+        if (q > start) emit_stretch_bits(&s, w, start, q);
+        if (s.status != CARQUET_OK) break;
+        int64_t run = e - q;
+        if (run < 64 && (size_t)(s.end - s.p) >= 2) {
+            s.p[0] = (uint8_t)(run << 1);
+            s.p[1] = (uint8_t)v;
+            s.p += 2;
+        } else {
+            rle_sink_run(&s, v, run, 1);
+        }
         start = e;
     }
-    emit_stretch_bits(&s, w, start, n);
+    if (n > start) emit_stretch_bits(&s, w, start, n);
     return rle_sink_finish(&s);
 }
 
@@ -1299,7 +1627,7 @@ carquet_status_t carquet_rle_encode_all(
 /* Levels of a 1-bit stream (max level 1: flat nullable definition levels,
  * single-level list repetition levels) go through the bit array; a stream
  * holding any other value, and wider levels, take the stepwise path. */
-enum { RLE_STACK_BIT_WORDS = 66 };
+enum { RLE_STACK_BIT_WORDS = 2050 };
 
 carquet_status_t carquet_rle_encode_levels(
     const int16_t* input,

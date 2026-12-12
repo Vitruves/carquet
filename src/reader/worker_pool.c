@@ -71,11 +71,14 @@ static void* worker_thread_func(void* arg) {
         }
 
         /* Dequeue task */
+        bool was_full = (pool->queue_count >= CARQUET_POOL_QUEUE_CAPACITY);
         carquet_task_t task = pool->queue[pool->queue_head];
         pool->queue_head = (pool->queue_head + 1) % CARQUET_POOL_QUEUE_CAPACITY;
         pool->queue_count--;
         pool->active_tasks++;
-        POOL_SIGNAL_NOT_FULL(pool);  /* Unblock any waiting submitter */
+        if (was_full) {
+            POOL_SIGNAL_NOT_FULL(pool);  /* Unblock any waiting submitter */
+        }
         POOL_UNLOCK(pool);
 
         /* Execute task outside lock */

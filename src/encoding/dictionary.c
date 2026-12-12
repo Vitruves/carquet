@@ -731,25 +731,116 @@ static carquet_status_t build_fixed_int(size_t size, const uint8_t* src,
             bits = nbits;
             mask = nmask;
         }
-        for (int64_t j = 0; j < block; j++) {
-            uint64_t x = word_load(p + (size_t)j * size, size);
-            uint32_t slot = map[x & mask];
-            if (!slot) {
-                if (n == UINT32_MAX) { status = CARQUET_ERROR_ENCODE; break; }
-                if (!fixed_word_entries_grow(&entries, &entries_cap, n)) {
-                    status = CARQUET_ERROR_OUT_OF_MEMORY;
-                    break;
+        if (size == 8) {
+            const uint64_t* p64 = (const uint64_t*)(const void*)p;
+            int64_t j = 0;
+            for (; j + 4 <= block; j += 4) {
+                uint64_t x0 = p64[j + 0], x1 = p64[j + 1];
+                uint64_t x2 = p64[j + 2], x3 = p64[j + 3];
+                uint32_t s0 = map[x0 & mask], s1 = map[x1 & mask];
+                uint32_t s2 = map[x2 & mask], s3 = map[x3 & mask];
+                if ((s0 == 0) | (s1 == 0) | (s2 == 0) | (s3 == 0)) {
+                    for (int64_t k = 0; k < 4; k++) {
+                        uint64_t x = p64[j + k];
+                        uint32_t slot = map[x & mask];
+                        if (!slot) {
+                            if (n == UINT32_MAX) { status = CARQUET_ERROR_ENCODE; goto done_block; }
+                            if (!fixed_word_entries_grow(&entries, &entries_cap, n)) {
+                                status = CARQUET_ERROR_OUT_OF_MEMORY;
+                                goto done_block;
+                            }
+                            entries[n] = x;
+                            slot = ++n;
+                            map[x & mask] = slot;
+                            if (max_dict_bytes && (size_t)n * 8 > max_dict_bytes) {
+                                *abandoned = true;
+                                goto done_block;
+                            }
+                        }
+                        indices[i + j + k] = slot - 1;
+                    }
+                    continue;
                 }
-                entries[n] = x;
-                slot = ++n;
-                map[x & mask] = slot;
-                if (max_dict_bytes && (size_t)n * size > max_dict_bytes) {
-                    *abandoned = true;
-                    break;
-                }
+                indices[i + j + 0] = s0 - 1;
+                indices[i + j + 1] = s1 - 1;
+                indices[i + j + 2] = s2 - 1;
+                indices[i + j + 3] = s3 - 1;
             }
-            indices[i + j] = slot - 1;
+            for (; j < block; j++) {
+                uint64_t x = p64[j];
+                uint32_t slot = map[x & mask];
+                if (!slot) {
+                    if (n == UINT32_MAX) { status = CARQUET_ERROR_ENCODE; break; }
+                    if (!fixed_word_entries_grow(&entries, &entries_cap, n)) {
+                        status = CARQUET_ERROR_OUT_OF_MEMORY;
+                        break;
+                    }
+                    entries[n] = x;
+                    slot = ++n;
+                    map[x & mask] = slot;
+                    if (max_dict_bytes && (size_t)n * 8 > max_dict_bytes) {
+                        *abandoned = true;
+                        break;
+                    }
+                }
+                indices[i + j] = slot - 1;
+            }
+        } else {
+            const uint32_t* p32 = (const uint32_t*)(const void*)p;
+            int64_t j = 0;
+            for (; j + 4 <= block; j += 4) {
+                uint32_t x0 = p32[j + 0], x1 = p32[j + 1];
+                uint32_t x2 = p32[j + 2], x3 = p32[j + 3];
+                uint32_t s0 = map[x0 & mask], s1 = map[x1 & mask];
+                uint32_t s2 = map[x2 & mask], s3 = map[x3 & mask];
+                if ((s0 == 0) | (s1 == 0) | (s2 == 0) | (s3 == 0)) {
+                    for (int64_t k = 0; k < 4; k++) {
+                        uint32_t x = p32[j + k];
+                        uint32_t slot = map[x & mask];
+                        if (!slot) {
+                            if (n == UINT32_MAX) { status = CARQUET_ERROR_ENCODE; goto done_block; }
+                            if (!fixed_word_entries_grow(&entries, &entries_cap, n)) {
+                                status = CARQUET_ERROR_OUT_OF_MEMORY;
+                                goto done_block;
+                            }
+                            entries[n] = x;
+                            slot = ++n;
+                            map[x & mask] = slot;
+                            if (max_dict_bytes && (size_t)n * 4 > max_dict_bytes) {
+                                *abandoned = true;
+                                goto done_block;
+                            }
+                        }
+                        indices[i + j + k] = slot - 1;
+                    }
+                    continue;
+                }
+                indices[i + j + 0] = s0 - 1;
+                indices[i + j + 1] = s1 - 1;
+                indices[i + j + 2] = s2 - 1;
+                indices[i + j + 3] = s3 - 1;
+            }
+            for (; j < block; j++) {
+                uint32_t x = p32[j];
+                uint32_t slot = map[x & mask];
+                if (!slot) {
+                    if (n == UINT32_MAX) { status = CARQUET_ERROR_ENCODE; break; }
+                    if (!fixed_word_entries_grow(&entries, &entries_cap, n)) {
+                        status = CARQUET_ERROR_OUT_OF_MEMORY;
+                        break;
+                    }
+                    entries[n] = x;
+                    slot = ++n;
+                    map[x & mask] = slot;
+                    if (max_dict_bytes && (size_t)n * 4 > max_dict_bytes) {
+                        *abandoned = true;
+                        break;
+                    }
+                }
+                indices[i + j] = slot - 1;
+            }
         }
+done_block:
         i += block;
     }
     if (status == CARQUET_OK && !*abandoned) {

@@ -11,7 +11,12 @@
  */
 
 #include "bitpack.h"
+#include "core/endian.h"
 #include <string.h>
+
+#if defined(__SIZEOF_INT128__)
+__extension__ typedef unsigned __int128 carquet_u128_t;
+#endif
 
 extern carquet_bitunpack8_fn carquet_dispatch_get_bitunpack8_fn(int bit_width);
 extern int carquet_dispatch_get_bitunpack_wide(int bit_width,
@@ -254,8 +259,96 @@ size_t carquet_bitunpack_32(const uint8_t* input, size_t count,
     /* Process groups of 8. Resolve the per-group kernel ONCE outside the loop
      * instead of re-running SIMD dispatch on every group: the SIMD kernel for
      * this width if the CPU has one, else the scalar specialization (1-8);
-     * otherwise call the general unpack directly. */
+     * otherwise use register-only unrolled loops (no per-group stack staging)
+     * while at least 2 groups remain, falling back to carquet_bitunpack8_general
+     * for the final group. */
     carquet_bitunpack8_fn fn8 = carquet_get_bitunpack8_fn(bit_width);  /* NULL: no kernel */
+
+#if CARQUET_LITTLE_ENDIAN
+    if (bit_width == 7 && i + 16 <= count) {
+        /* 2 groups = 14 bytes >= 8: one 64-bit load per 8 values, no indirect call. */
+        for (; i + 16 <= count; i += 8) {
+            uint64_t v;
+            memcpy(&v, input + bytes_consumed, 8);
+            values[i + 0] = (uint32_t)(v) & 0x7Fu;
+            values[i + 1] = (uint32_t)(v >> 7) & 0x7Fu;
+            values[i + 2] = (uint32_t)(v >> 14) & 0x7Fu;
+            values[i + 3] = (uint32_t)(v >> 21) & 0x7Fu;
+            values[i + 4] = (uint32_t)(v >> 28) & 0x7Fu;
+            values[i + 5] = (uint32_t)(v >> 35) & 0x7Fu;
+            values[i + 6] = (uint32_t)(v >> 42) & 0x7Fu;
+            values[i + 7] = (uint32_t)(v >> 49) & 0x7Fu;
+            bytes_consumed += 7;
+        }
+    }
+#if defined(__SIZEOF_INT128__)
+    if (fn8 == NULL && i + 16 <= count) {
+#define UNPACK8_LE_128_CASE(W) \
+        case (W): { \
+            const uint32_t mask = (1u << (W)) - 1u; \
+            for (; i + 16 <= count; i += 8) { \
+                uint64_t lo, hi; \
+                memcpy(&lo, input + bytes_consumed, 8); \
+                memcpy(&hi, input + bytes_consumed + 8, 8); \
+                carquet_u128_t bits = (carquet_u128_t)lo | ((carquet_u128_t)hi << 64); \
+                values[i + 0] = (uint32_t)(bits) & mask; \
+                values[i + 1] = (uint32_t)(bits >> (1 * (W))) & mask; \
+                values[i + 2] = (uint32_t)(bits >> (2 * (W))) & mask; \
+                values[i + 3] = (uint32_t)(bits >> (3 * (W))) & mask; \
+                values[i + 4] = (uint32_t)(bits >> (4 * (W))) & mask; \
+                values[i + 5] = (uint32_t)(bits >> (5 * (W))) & mask; \
+                values[i + 6] = (uint32_t)(bits >> (6 * (W))) & mask; \
+                values[i + 7] = (uint32_t)(bits >> (7 * (W))) & mask; \
+                bytes_consumed += (W); \
+            } \
+            break; \
+        }
+#define UNPACK8_LE_192_CASE(W) \
+        case (W): { \
+            const uint32_t mask = (1u << (W)) - 1u; \
+            for (; i + 16 <= count; i += 8) { \
+                uint64_t w0, w1, w2; \
+                memcpy(&w0, input + bytes_consumed, 8); \
+                memcpy(&w1, input + bytes_consumed + 8, 8); \
+                memcpy(&w2, input + bytes_consumed + 16, 8); \
+                carquet_u128_t lo128 = (carquet_u128_t)w0 | ((carquet_u128_t)w1 << 64); \
+                carquet_u128_t hi128 = (carquet_u128_t)w1 | ((carquet_u128_t)w2 << 64); \
+                values[i + 0] = (uint32_t)(lo128) & mask; \
+                values[i + 1] = (uint32_t)(lo128 >> (1 * (W))) & mask; \
+                values[i + 2] = (uint32_t)(lo128 >> (2 * (W))) & mask; \
+                values[i + 3] = (uint32_t)(lo128 >> (3 * (W))) & mask; \
+                values[i + 4] = (uint32_t)(lo128 >> (4 * (W))) & mask; \
+                values[i + 5] = (uint32_t)(hi128 >> (5 * (W) - 64)) & mask; \
+                values[i + 6] = (uint32_t)(hi128 >> (6 * (W) - 64)) & mask; \
+                values[i + 7] = (uint32_t)(hi128 >> (7 * (W) - 64)) & mask; \
+                bytes_consumed += (W); \
+            } \
+            break; \
+        }
+        switch (bit_width) {
+            UNPACK8_LE_128_CASE(9)
+            UNPACK8_LE_128_CASE(10)
+            UNPACK8_LE_128_CASE(11)
+            UNPACK8_LE_128_CASE(12)
+            UNPACK8_LE_128_CASE(13)
+            UNPACK8_LE_128_CASE(14)
+            UNPACK8_LE_128_CASE(15)
+            UNPACK8_LE_192_CASE(17)
+            UNPACK8_LE_192_CASE(18)
+            UNPACK8_LE_192_CASE(19)
+            UNPACK8_LE_192_CASE(20)
+            UNPACK8_LE_192_CASE(21)
+            UNPACK8_LE_192_CASE(22)
+            UNPACK8_LE_192_CASE(23)
+            UNPACK8_LE_192_CASE(24)
+            default: break;
+        }
+#undef UNPACK8_LE_128_CASE
+#undef UNPACK8_LE_192_CASE
+    }
+#endif /* __SIZEOF_INT128__ */
+#endif /* CARQUET_LITTLE_ENDIAN */
+
     if (fn8 != NULL) {
         for (; i + 8 <= count; i += 8) {
             fn8(input + bytes_consumed, values + i);
@@ -369,7 +462,100 @@ size_t carquet_bitpack_32(const uint32_t* values, size_t count,
     size_t bytes_written = 0;
     size_t i = 0;
 
-    /* Process groups of 8 */
+    /* Fast register-only packing while at least 2 groups remain (guaranteed
+     * slop so 8/16/24-byte stores stay strictly within output bounds). */
+#if CARQUET_LITTLE_ENDIAN
+    if (bit_width >= 4 && bit_width <= 8 && i + 16 <= count) {
+        const uint64_t mask = (1ULL << bit_width) - 1ULL;
+        for (; i + 16 <= count; i += 8) {
+            const uint32_t* v = values + i;
+            uint64_t acc =
+                ((uint64_t)(v[0] & mask)) |
+                ((uint64_t)(v[1] & mask) << (1 * bit_width)) |
+                ((uint64_t)(v[2] & mask) << (2 * bit_width)) |
+                ((uint64_t)(v[3] & mask) << (3 * bit_width)) |
+                ((uint64_t)(v[4] & mask) << (4 * bit_width)) |
+                ((uint64_t)(v[5] & mask) << (5 * bit_width)) |
+                ((uint64_t)(v[6] & mask) << (6 * bit_width)) |
+                ((uint64_t)(v[7] & mask) << (7 * bit_width));
+            memcpy(output + bytes_written, &acc, 8);
+            bytes_written += (size_t)bit_width;
+        }
+    }
+#if defined(__SIZEOF_INT128__)
+    if (bit_width >= 9 && bit_width <= 24 && bit_width != 16 && i + 16 <= count) {
+#define PACK8_LE_128_CASE(W) \
+        case (W): { \
+            const uint32_t mask = (1u << (W)) - 1u; \
+            for (; i + 16 <= count; i += 8) { \
+                const uint32_t* v = values + i; \
+                carquet_u128_t acc = \
+                    ((carquet_u128_t)(v[0] & mask)) | \
+                    ((carquet_u128_t)(v[1] & mask) << (1 * (W))) | \
+                    ((carquet_u128_t)(v[2] & mask) << (2 * (W))) | \
+                    ((carquet_u128_t)(v[3] & mask) << (3 * (W))) | \
+                    ((carquet_u128_t)(v[4] & mask) << (4 * (W))) | \
+                    ((carquet_u128_t)(v[5] & mask) << (5 * (W))) | \
+                    ((carquet_u128_t)(v[6] & mask) << (6 * (W))) | \
+                    ((carquet_u128_t)(v[7] & mask) << (7 * (W))); \
+                uint64_t lo = (uint64_t)acc; \
+                uint64_t hi = (uint64_t)(acc >> 64); \
+                memcpy(output + bytes_written, &lo, 8); \
+                memcpy(output + bytes_written + 8, &hi, 8); \
+                bytes_written += (W); \
+            } \
+            break; \
+        }
+#define PACK8_LE_192_CASE(W) \
+        case (W): { \
+            const uint32_t mask = (1u << (W)) - 1u; \
+            for (; i + 16 <= count; i += 8) { \
+                const uint32_t* v = values + i; \
+                carquet_u128_t lo128 = \
+                    ((carquet_u128_t)(v[0] & mask)) | \
+                    ((carquet_u128_t)(v[1] & mask) << (1 * (W))) | \
+                    ((carquet_u128_t)(v[2] & mask) << (2 * (W))) | \
+                    ((carquet_u128_t)(v[3] & mask) << (3 * (W))) | \
+                    ((carquet_u128_t)(v[4] & mask) << (4 * (W))); \
+                carquet_u128_t hi128 = \
+                    ((carquet_u128_t)(v[5] & mask) << (5 * (W) - 64)) | \
+                    ((carquet_u128_t)(v[6] & mask) << (6 * (W) - 64)) | \
+                    ((carquet_u128_t)(v[7] & mask) << (7 * (W) - 64)); \
+                uint64_t w0 = (uint64_t)lo128; \
+                uint64_t w1 = (uint64_t)(lo128 >> 64) | (uint64_t)hi128; \
+                uint64_t w2 = (uint64_t)(hi128 >> 64); \
+                memcpy(output + bytes_written, &w0, 8); \
+                memcpy(output + bytes_written + 8, &w1, 8); \
+                memcpy(output + bytes_written + 16, &w2, 8); \
+                bytes_written += (W); \
+            } \
+            break; \
+        }
+        switch (bit_width) {
+            PACK8_LE_128_CASE(9)
+            PACK8_LE_128_CASE(10)
+            PACK8_LE_128_CASE(11)
+            PACK8_LE_128_CASE(12)
+            PACK8_LE_128_CASE(13)
+            PACK8_LE_128_CASE(14)
+            PACK8_LE_128_CASE(15)
+            PACK8_LE_192_CASE(17)
+            PACK8_LE_192_CASE(18)
+            PACK8_LE_192_CASE(19)
+            PACK8_LE_192_CASE(20)
+            PACK8_LE_192_CASE(21)
+            PACK8_LE_192_CASE(22)
+            PACK8_LE_192_CASE(23)
+            PACK8_LE_192_CASE(24)
+            default: break;
+        }
+#undef PACK8_LE_128_CASE
+#undef PACK8_LE_192_CASE
+    }
+#endif /* __SIZEOF_INT128__ */
+#endif /* CARQUET_LITTLE_ENDIAN */
+
+    /* Process remaining groups of 8 */
     for (; i + 8 <= count; i += 8) {
         carquet_bitpack8_32(values + i, bit_width, output + bytes_written);
         bytes_written += bit_width;
