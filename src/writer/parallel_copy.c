@@ -22,6 +22,9 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #endif
 
 #define PC_MIN_BYTES ((size_t)4 << 20)     /* below: one memcpy */
@@ -69,14 +72,29 @@ static int pc_cpu_count(void) {
     return n > 0 ? (int)n : 1;
 #endif
 }
+static int pc_helper_count(void) {
+#ifdef __APPLE__
+    /* On Apple Silicon (hybrid P+E cores), keep parallel memcpy on the P-core
+     * cluster (caller + helpers <= perflevel0) so an E-core straggler does not
+     * stall the join barrier. */
+    int32_t pcores = 0;
+    size_t len = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &len, NULL, 0) == 0 &&
+        pcores > 1) {
+        int helpers = (int)pcores - 1;
+        return helpers > PC_MAX_HELPERS ? PC_MAX_HELPERS : helpers;
+    }
+#endif
+    int helpers = pc_cpu_count() / 2;
+    return helpers > PC_MAX_HELPERS ? PC_MAX_HELPERS : helpers;
+}
 #endif
 
 void carquet_parallel_copy(void* dst, const void* src, size_t n) {
 #ifdef PC_HAVE_ATOMICS
     if (n >= PC_MIN_BYTES && pc_try_acquire()) {
         if (g_pc_helpers < 0) {
-            int helpers = pc_cpu_count() / 2;
-            if (helpers > PC_MAX_HELPERS) helpers = PC_MAX_HELPERS;
+            int helpers = pc_helper_count();
             g_pc_pool = helpers > 0 ? carquet_worker_pool_create(helpers) : NULL;
             g_pc_helpers = g_pc_pool ? helpers : 0;
         }
@@ -85,6 +103,7 @@ void carquet_parallel_copy(void* dst, const void* src, size_t n) {
             if (parts > (size_t)g_pc_helpers + 1) parts = (size_t)g_pc_helpers + 1;
             size_t per = (n / parts + 63) & ~(size_t)63;
             pc_piece_t pieces[PC_MAX_HELPERS + 1];
+            void* args[PC_MAX_HELPERS];
             size_t np = 0;
             for (size_t off = 0; off < n; off += per) {
                 pieces[np].dst = (uint8_t*)dst + off;
@@ -92,11 +111,12 @@ void carquet_parallel_copy(void* dst, const void* src, size_t n) {
                 pieces[np].n = n - off < per ? n - off : per;
                 np++;
             }
-            for (size_t i = 1; i < np; i++) {
-                carquet_worker_pool_submit(g_pc_pool, pc_run, &pieces[i]);
+            if (np > 1) {
+                for (size_t i = 1; i < np; i++) args[i - 1] = &pieces[i];
+                carquet_worker_pool_submit_batch(g_pc_pool, pc_run, args, (int32_t)(np - 1));
             }
             pc_run(&pieces[0]);
-            carquet_worker_pool_wait(g_pc_pool);
+            if (np > 1) carquet_worker_pool_wait(g_pc_pool);
             pc_release();
             return;
         }
