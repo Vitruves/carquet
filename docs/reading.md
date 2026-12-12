@@ -411,6 +411,10 @@ if (carquet_reader_read_arrow(reader, /*row_group=*/0, &aschema, &aarray, &err) 
 
 This reassembles the nested structure from the columns' repetition/definition levels (the read-side inverse of `carquet_writer_write_arrow()`). See [`nested-data.md`](./nested-data.md#arbitrary-depth-nesting-via-the-arrow-c-data-interface).
 
+## Custom Codecs
+
+`carquet_register_codec()` lets you plug in an alternative codec implementation for any compressed `carquet_compression_t` slot (process-wide, call at startup before opening readers or writers). A registered codec takes precedence over the built-in one, so you can supply `LZO` (or `BROTLI` when built with `CARQUET_ENABLE_BROTLI=OFF`) or swap a built-in codec such as `SNAPPY` or `GZIP` for an external library (e.g. Google's C++ Snappy or a hardware-accelerated implementation). See [`writing.md`](./writing.md) for details.
+
 ## Lifetime and Ownership
 
 - Close column readers with `carquet_column_reader_free()`.

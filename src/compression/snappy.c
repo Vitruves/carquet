@@ -25,6 +25,7 @@
 
 #include <carquet/error.h>
 #include "snappy.h"
+#include "core/endian.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -37,18 +38,33 @@
 #define SNAPPY_HAVE_NEON 0
 #endif
 
-#if defined(__SSE2__)
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
 #define SNAPPY_HAVE_SSE2 1
 #else
 #define SNAPPY_HAVE_SSE2 0
 #endif
 
-#if defined(__SSSE3__)
+#if defined(__SSSE3__) || defined(__AVX__) || defined(__AVX2__)
 #include <tmmintrin.h>
 #define SNAPPY_HAVE_SSSE3 1
 #else
 #define SNAPPY_HAVE_SSSE3 0
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#define SNAPPY_HAVE_RUNTIME_AVX2 1
+#include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define SNAPPY_AVX2_TARGET
+#else
+#include <cpuid.h>
+#define SNAPPY_AVX2_TARGET __attribute__((target("avx2,bmi2,ssse3")))
+#endif
+#else
+#define SNAPPY_HAVE_RUNTIME_AVX2 0
 #endif
 
 #if SNAPPY_HAVE_SSSE3 || SNAPPY_HAVE_NEON
@@ -138,6 +154,8 @@ static inline void copy64(const void* src, void* dst) {
 static inline void copy128(const void* src, void* dst) {
 #if SNAPPY_HAVE_SSE2
     _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)src));
+#elif SNAPPY_HAVE_NEON
+    vst1q_u8((uint8_t*)dst, vld1q_u8((const uint8_t*)src));
 #else
     uint64_t lo, hi;
     memcpy(&lo, src, 8);
@@ -147,47 +165,55 @@ static inline void copy128(const void* src, void* dst) {
 #endif
 }
 
-/* ============================================================================
- * kLengthMinusOffset — Tag decode lookup table
- * Encodes length - (offset << 8) for copy-1/copy-2 length extraction.
- * From Google Snappy (BSD-3-Clause). Low byte = copy length.
- * ============================================================================ */
+static inline uint32_t snappy_extract_low_bytes(uint32_t data, uint32_t n) {
+#if defined(__BMI2__)
+    return _bzhi_u32(data, n * 8u);
+#else
+    /* n is in {0, 1, 2}: shifts are 16, 8, 0 -> masks 0, 0xFF, 0xFFFF. */
+    return data & (0xFFFFu >> ((2u - n) * 8u));
+#endif
+}
 
-static const int16_t kLengthMinusOffset[256] = {
-    /* Generated from: LengthMinusOffset(tag>>2, tag&3) for tag 0..255
-     * Low byte = copy length. Used for fast copy-1/copy-2 length decode. */
-     -255,     4,     1,   255,  -254,     5,     2,   255,
-     -253,     6,     3,   255,  -252,     7,     4,   255,
-     -251,     8,     5,   255,  -250,     9,     6,   255,
-     -249,    10,     7,   255,  -248,    11,     8,   255,
-     -247,  -252,     9,   255,  -246,  -251,    10,   255,
-     -245,  -250,    11,   255,  -244,  -249,    12,   255,
-     -243,  -248,    13,   255,  -242,  -247,    14,   255,
-     -241,  -246,    15,   255,  -240,  -245,    16,   255,
-     -239,  -508,    17,   255,  -238,  -507,    18,   255,
-     -237,  -506,    19,   255,  -236,  -505,    20,   255,
-     -235,  -504,    21,   255,  -234,  -503,    22,   255,
-     -233,  -502,    23,   255,  -232,  -501,    24,   255,
-     -231,  -764,    25,   255,  -230,  -763,    26,   255,
-     -229,  -762,    27,   255,  -228,  -761,    28,   255,
-     -227,  -760,    29,   255,  -226,  -759,    30,   255,
-     -225,  -758,    31,   255,  -224,  -757,    32,   255,
-     -223, -1020,    33,   255,  -222, -1019,    34,   255,
-     -221, -1018,    35,   255,  -220, -1017,    36,   255,
-     -219, -1016,    37,   255,  -218, -1015,    38,   255,
-     -217, -1014,    39,   255,  -216, -1013,    40,   255,
-     -215, -1276,    41,   255,  -214, -1275,    42,   255,
-     -213, -1274,    43,   255,  -212, -1273,    44,   255,
-     -211, -1272,    45,   255,  -210, -1271,    46,   255,
-     -209, -1270,    47,   255,  -208, -1269,    48,   255,
-     -207, -1532,    49,   255,  -206, -1531,    50,   255,
-     -205, -1530,    51,   255,  -204, -1529,    52,   255,
-     -203, -1528,    53,   255,  -202, -1527,    54,   255,
-     -201, -1526,    55,   255,  -200, -1525,    56,   255,
-     -199, -1788,    57,   255,  -198, -1787,    58,   255,
-     -197, -1786,    59,   255,  -196, -1785,    60,   255,
-      255, -1784,    61,   255,   255, -1783,    62,   255,
-      255, -1782,    63,   255,   255, -1781,    64,   255,
+/* ============================================================================
+ * kFastTagTable — Branchless tag decode table (for LITERAL <= 60, COPY_1/2)
+ *   0:          slow path (long literal > 60B or COPY_4)
+ *   low byte:   token output length (1..64)
+ *   high byte:  offset_hi >> 8 (0..7 for COPY_1, 0 for COPY_2, 1 for LITERAL
+ *               so literal's dummy copy_offset is 256 >= 16).
+ * ============================================================================ */
+static const uint16_t kFastTagTable[256] = {
+    0x0101, 0x0004, 0x0001, 0x0000, 0x0102, 0x0005, 0x0002, 0x0000,
+    0x0103, 0x0006, 0x0003, 0x0000, 0x0104, 0x0007, 0x0004, 0x0000,
+    0x0105, 0x0008, 0x0005, 0x0000, 0x0106, 0x0009, 0x0006, 0x0000,
+    0x0107, 0x000A, 0x0007, 0x0000, 0x0108, 0x000B, 0x0008, 0x0000,
+    0x0109, 0x0104, 0x0009, 0x0000, 0x010A, 0x0105, 0x000A, 0x0000,
+    0x010B, 0x0106, 0x000B, 0x0000, 0x010C, 0x0107, 0x000C, 0x0000,
+    0x010D, 0x0108, 0x000D, 0x0000, 0x010E, 0x0109, 0x000E, 0x0000,
+    0x010F, 0x010A, 0x000F, 0x0000, 0x0110, 0x010B, 0x0010, 0x0000,
+    0x0111, 0x0204, 0x0011, 0x0000, 0x0112, 0x0205, 0x0012, 0x0000,
+    0x0113, 0x0206, 0x0013, 0x0000, 0x0114, 0x0207, 0x0014, 0x0000,
+    0x0115, 0x0208, 0x0015, 0x0000, 0x0116, 0x0209, 0x0016, 0x0000,
+    0x0117, 0x020A, 0x0017, 0x0000, 0x0118, 0x020B, 0x0018, 0x0000,
+    0x0119, 0x0304, 0x0019, 0x0000, 0x011A, 0x0305, 0x001A, 0x0000,
+    0x011B, 0x0306, 0x001B, 0x0000, 0x011C, 0x0307, 0x001C, 0x0000,
+    0x011D, 0x0308, 0x001D, 0x0000, 0x011E, 0x0309, 0x001E, 0x0000,
+    0x011F, 0x030A, 0x001F, 0x0000, 0x0120, 0x030B, 0x0020, 0x0000,
+    0x0121, 0x0404, 0x0021, 0x0000, 0x0122, 0x0405, 0x0022, 0x0000,
+    0x0123, 0x0406, 0x0023, 0x0000, 0x0124, 0x0407, 0x0024, 0x0000,
+    0x0125, 0x0408, 0x0025, 0x0000, 0x0126, 0x0409, 0x0026, 0x0000,
+    0x0127, 0x040A, 0x0027, 0x0000, 0x0128, 0x040B, 0x0028, 0x0000,
+    0x0129, 0x0504, 0x0029, 0x0000, 0x012A, 0x0505, 0x002A, 0x0000,
+    0x012B, 0x0506, 0x002B, 0x0000, 0x012C, 0x0507, 0x002C, 0x0000,
+    0x012D, 0x0508, 0x002D, 0x0000, 0x012E, 0x0509, 0x002E, 0x0000,
+    0x012F, 0x050A, 0x002F, 0x0000, 0x0130, 0x050B, 0x0030, 0x0000,
+    0x0131, 0x0604, 0x0031, 0x0000, 0x0132, 0x0605, 0x0032, 0x0000,
+    0x0133, 0x0606, 0x0033, 0x0000, 0x0134, 0x0607, 0x0034, 0x0000,
+    0x0135, 0x0608, 0x0035, 0x0000, 0x0136, 0x0609, 0x0036, 0x0000,
+    0x0137, 0x060A, 0x0037, 0x0000, 0x0138, 0x060B, 0x0038, 0x0000,
+    0x0139, 0x0704, 0x0039, 0x0000, 0x013A, 0x0705, 0x003A, 0x0000,
+    0x013B, 0x0706, 0x003B, 0x0000, 0x013C, 0x0707, 0x003C, 0x0000,
+    0x0000, 0x0708, 0x003D, 0x0000, 0x0000, 0x0709, 0x003E, 0x0000,
+    0x0000, 0x070A, 0x003F, 0x0000, 0x0000, 0x070B, 0x0040, 0x0000,
 };
 
 /* ============================================================================
@@ -492,6 +518,152 @@ const char* carquet_snappy_diag_format(const carquet_snappy_diag_t* diag,
         return CARQUET_ERROR_INVALID_COMPRESSED_DATA;                 \
     } while (0)
 
+/* ============================================================================
+ * x86-64 runtime-dispatched AVX2 + BMI2 + SSSE3 fast decompression loop
+ *
+ * Portable x86-64 builds (CARQUET_NATIVE_ARCH=OFF, MSVC default) compile
+ * snappy.c without -mavx2/-mbmi2. Checking CPUID once at runtime lets those
+ * builds use 256-bit copies (for offset >= 32) and BMI2 bzhi without raising
+ * the baseline ISA requirement.
+ * ============================================================================ */
+
+#if SNAPPY_HAVE_RUNTIME_AVX2 && CARQUET_LITTLE_ENDIAN
+
+static int snappy_cpu_has_avx2_bmi2(void) {
+    unsigned ecx1 = 0, ebx7 = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    int info[4];
+    __cpuid(info, 0);
+    if (info[0] < 7) return 0;
+    __cpuid(info, 1);
+    ecx1 = (unsigned)info[2];
+    if (!((ecx1 >> 9) & 1) || !((ecx1 >> 27) & 1) || !((ecx1 >> 28) & 1)) return 0;
+    uint64_t xcr0 = (uint64_t)_xgetbv(0);
+    if ((xcr0 & 0x6u) != 0x6u) return 0;
+    __cpuidex(info, 7, 0);
+    ebx7 = (unsigned)info[1];
+#else
+    unsigned eax = 0, ebx = 0, edx = 0, ecx7 = 0;
+    if (!__get_cpuid(0, &eax, &ebx, &ecx1, &edx) || eax < 7) return 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx1, &edx)) return 0;
+    if (!((ecx1 >> 9) & 1) || !((ecx1 >> 27) & 1) || !((ecx1 >> 28) & 1)) return 0;
+    uint32_t xlo, xhi;
+    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    uint64_t xcr0 = ((uint64_t)xhi << 32) | xlo;
+    if ((xcr0 & 0x6u) != 0x6u) return 0;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx7, &ecx7, &edx)) return 0;
+#endif
+    /* AVX2 (ebx bit 5) and BMI2 (ebx bit 8); SSSE3 checked via ecx1 bit 9. */
+    return ((ebx7 >> 5) & 1) && ((ebx7 >> 8) & 1);
+}
+
+/* 0 = unchecked, 1 = scalar/SSE, 2 = AVX2+BMI2+SSSE3 */
+#if defined(_MSC_VER) && !defined(__clang__)
+static volatile long g_snappy_avx2_state;
+static int snappy_use_avx2(void) {
+    int s = (int)_InterlockedCompareExchange(&g_snappy_avx2_state, 0, 0);
+    if (s == 0) {
+        s = snappy_cpu_has_avx2_bmi2() ? 2 : 1;
+        _InterlockedExchange(&g_snappy_avx2_state, (long)s);
+    }
+    return s == 2;
+}
+#else
+static int g_snappy_avx2_state;
+static int snappy_use_avx2(void) {
+    int s = __atomic_load_n(&g_snappy_avx2_state, __ATOMIC_RELAXED);
+    if (s == 0) {
+        s = snappy_cpu_has_avx2_bmi2() ? 2 : 1;
+        __atomic_store_n(&g_snappy_avx2_state, s, __ATOMIC_RELAXED);
+    }
+    return s == 2;
+}
+#endif
+
+SNAPPY_AVX2_TARGET
+static void snappy_decompress_fast_avx2(
+    const uint8_t** ip_io,
+    const uint8_t* ip_fast_limit,
+    uint8_t* dst,
+    uint8_t** op_io,
+    uint8_t* op_fast_limit) {
+
+    const uint8_t* ip = *ip_io;
+    uint8_t* op = *op_io;
+    uint8_t tag = *ip++;
+
+    for (;;) {
+        uint32_t data;
+        memcpy(&data, ip, 4);
+        uint32_t type = tag & 3u;
+        int is_lit = (type == 0);
+        size_t ip_adv = is_lit ? ((size_t)(tag >> 2) + 1) : (size_t)type;
+
+        uint32_t entry = kFastTagTable[tag];
+        if (SNAPPY_PREDICT_FALSE(entry == 0)) {
+            ip--;
+            break;
+        }
+
+        const uint8_t* lit_src = ip;
+        ip += ip_adv;
+        uint8_t next_tag = *ip++;
+
+        size_t len = entry & 0xFFu;
+        uint32_t trailer = _bzhi_u32(data, type * 8u);
+        size_t copy_offset = (size_t)(entry & 0xFF00u) + (size_t)trailer;
+        size_t avail = is_lit ? ~(size_t)0 : (size_t)(op - dst);
+
+        if (SNAPPY_PREDICT_FALSE(copy_offset - 1 >= avail)) {
+            ip = lit_src - 1;
+            break;
+        }
+
+        const uint8_t* copy_src = is_lit ? lit_src : (op - copy_offset);
+        if (SNAPPY_PREDICT_TRUE(copy_offset >= 32)) {
+            /* Sequential 32-byte copies: valid for all literals (offset 256)
+             * and copies with offset >= 32, zero length branches. */
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(copy_src + 0));
+            _mm256_storeu_si256((__m256i*)(op + 0), v0);
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(copy_src + 32));
+            _mm256_storeu_si256((__m256i*)(op + 32), v1);
+        } else if (copy_offset >= 16) {
+            _mm_storeu_si128((__m128i*)(op + 0),  _mm_loadu_si128((const __m128i*)(copy_src + 0)));
+            _mm_storeu_si128((__m128i*)(op + 16), _mm_loadu_si128((const __m128i*)(copy_src + 16)));
+            _mm_storeu_si128((__m128i*)(op + 32), _mm_loadu_si128((const __m128i*)(copy_src + 32)));
+            _mm_storeu_si128((__m128i*)(op + 48), _mm_loadu_si128((const __m128i*)(copy_src + 48)));
+        } else {
+            __m128i mask = _mm_loadu_si128((const __m128i*)snappy_masks_offset0[copy_offset]);
+            __m128i raw  = _mm_loadu_si128((const __m128i*)copy_src);
+            __m128i pat  = _mm_shuffle_epi8(raw, mask);
+            _mm_storeu_si128((__m128i*)(op + 0), pat);
+            if (len > 16) {
+                __m128i shuf = _mm_loadu_si128((const __m128i*)snappy_masks_offset16[copy_offset]);
+                pat = _mm_shuffle_epi8(pat, shuf);
+                _mm_storeu_si128((__m128i*)(op + 16), pat);
+                if (len > 32) {
+                    pat = _mm_shuffle_epi8(pat, shuf);
+                    _mm_storeu_si128((__m128i*)(op + 32), pat);
+                    pat = _mm_shuffle_epi8(pat, shuf);
+                    _mm_storeu_si128((__m128i*)(op + 48), pat);
+                }
+            }
+        }
+
+        op += len;
+        tag = next_tag;
+        if (SNAPPY_PREDICT_FALSE(ip >= ip_fast_limit || op >= op_fast_limit)) {
+            ip--;
+            break;
+        }
+    }
+
+    *ip_io = ip;
+    *op_io = op;
+}
+
+#endif /* SNAPPY_HAVE_RUNTIME_AVX2 && CARQUET_LITTLE_ENDIAN */
+
 carquet_status_t carquet_snappy_decompress_diag(
     const uint8_t* src,
     size_t src_size,
@@ -545,8 +717,108 @@ carquet_status_t carquet_snappy_decompress_diag(
     /* For safe SIMD writes, we need slop at the end */
     uint8_t* const op_limit_min_slop = (uncompressed_len >= SNAPPY_SLOP_BYTES)
         ? (op_end - SNAPPY_SLOP_BYTES + 1) : dst;
+#if CARQUET_LITTLE_ENDIAN
+    /* Fast loop requires >= 68 input bytes (tag + 64B copy + lookahead) and
+     * >= 64 output bytes so every 64B copy and next-tag load stays in-bounds. */
+    const uint8_t* const ip_fast_limit =
+        ((size_t)(ip_end - ip) > 68) ? (ip_end - 68) : ip;
+    uint8_t* const op_fast_limit =
+        (uncompressed_len > 64) ? (op_end - 64) : dst;
+#endif
 
     while (ip < ip_end && op < op_end) {
+#if CARQUET_LITTLE_ENDIAN
+        if (SNAPPY_PREDICT_TRUE(ip < ip_fast_limit && op < op_fast_limit)) {
+#if SNAPPY_HAVE_RUNTIME_AVX2
+            if (SNAPPY_PREDICT_TRUE(snappy_use_avx2())) {
+                snappy_decompress_fast_avx2(&ip, ip_fast_limit, dst, &op, op_fast_limit);
+            } else
+#endif
+            {
+                uint8_t tag = *ip++;
+            for (;;) {
+                uint32_t data = load32(ip);
+                uint32_t type = tag & 3u;
+                int is_lit = (type == 0);
+                /* Compute ip advance directly from tag (no table lookup on
+                 * the ip -> next_tag critical path). */
+                size_t ip_adv = is_lit ? ((size_t)(tag >> 2) + 1) : (size_t)type;
+
+                uint32_t entry = kFastTagTable[tag];
+                if (SNAPPY_PREDICT_FALSE(entry == 0)) {
+                    /* Long literal (> 60B) or COPY_4: handle in safe loop below. */
+                    ip--;
+                    break;
+                }
+
+                const uint8_t* lit_src = ip;
+                ip += ip_adv;
+                uint8_t next_tag = *ip++;
+
+                size_t len = entry & 0xFFu;
+                uint32_t trailer = snappy_extract_low_bytes(data, type);
+                size_t copy_offset = (size_t)(entry & 0xFF00u) + (size_t)trailer;
+                /* Branchless offset check: literals have copy_offset == 256
+                 * and avail == SIZE_MAX, so (255 >= SIZE_MAX) is always false
+                 * without branching on is_lit. */
+                size_t avail = is_lit ? ~(size_t)0 : (size_t)(op - dst);
+
+                if (SNAPPY_PREDICT_FALSE(copy_offset - 1 >= avail)) {
+                    ip = lit_src - 1;
+                    break;
+                }
+
+                const uint8_t* copy_src = is_lit ? lit_src : (op - copy_offset);
+                if (SNAPPY_PREDICT_TRUE(copy_offset >= 16)) {
+                    copy128(copy_src + 0,  op + 0);
+                    copy128(copy_src + 16, op + 16);
+                    copy128(copy_src + 32, op + 32);
+                    copy128(copy_src + 48, op + 48);
+                } else {
+#if SNAPPY_HAVE_NEON
+                    uint8x16_t pat = neon_load_pattern(copy_src, (int)copy_offset);
+                    vst1q_u8(op, pat);
+                    if (len > 16) {
+                        uint8x16_t shuf = neon_reshuffle_mask((int)copy_offset);
+                        pat = vqtbl1q_u8(pat, shuf);
+                        vst1q_u8(op + 16, pat);
+                        if (len > 32) {
+                            pat = vqtbl1q_u8(pat, shuf);
+                            vst1q_u8(op + 32, pat);
+                            pat = vqtbl1q_u8(pat, shuf);
+                            vst1q_u8(op + 48, pat);
+                        }
+                    }
+#elif SNAPPY_HAVE_SSSE3
+                    __m128i pat = ssse3_load_pattern(copy_src, (int)copy_offset);
+                    _mm_storeu_si128((__m128i*)op, pat);
+                    if (len > 16) {
+                        __m128i shuf = ssse3_reshuffle_mask((int)copy_offset);
+                        pat = _mm_shuffle_epi8(pat, shuf);
+                        _mm_storeu_si128((__m128i*)(op + 16), pat);
+                        if (len > 32) {
+                            pat = _mm_shuffle_epi8(pat, shuf);
+                            _mm_storeu_si128((__m128i*)(op + 32), pat);
+                            pat = _mm_shuffle_epi8(pat, shuf);
+                            _mm_storeu_si128((__m128i*)(op + 48), pat);
+                        }
+                    }
+#else
+                    (void)incremental_copy(copy_src, op, op + len, op_end);
+#endif
+                }
+
+                op += len;
+                tag = next_tag;
+                if (SNAPPY_PREDICT_FALSE(ip >= ip_fast_limit || op >= op_fast_limit)) {
+                    ip--;
+                    break;
+                }
+            }
+            }
+            if (ip >= ip_end || op >= op_end) break;
+        }
+#endif
         const uint8_t* const tag_start = ip;
         const uint8_t tag = *ip++;
         const uint8_t type = tag & 0x03;
@@ -592,8 +864,8 @@ carquet_status_t carquet_snappy_decompress_diag(
             op += literal_len;
 
         } else if (SNAPPY_PREDICT_TRUE(type != SNAPPY_COPY_4)) {
-            /* COPY_1 or COPY_2 — use kLengthMinusOffset for branchless decode */
-            int16_t entry = kLengthMinusOffset[tag];
+            /* COPY_1 or COPY_2 */
+            uint32_t entry = kFastTagTable[tag];
             uint32_t trailer;
             size_t length;
             size_t copy_offset;
