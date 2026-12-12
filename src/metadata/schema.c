@@ -554,6 +554,12 @@ bool carquet_schema_node_is_leaf(const carquet_schema_node_t* node) {
     return elem->has_type;
 }
 
+int32_t carquet_schema_node_num_children(const carquet_schema_node_t* node) {
+    /* node is nonnull per API contract */
+    const parquet_schema_element_t* elem = (const parquet_schema_element_t*)node;
+    return elem->has_type ? 0 : elem->num_children;
+}
+
 carquet_physical_type_t carquet_schema_node_physical_type(const carquet_schema_node_t* node) {
     /* node is nonnull per API contract */
     const parquet_schema_element_t* elem = (const parquet_schema_element_t*)node;

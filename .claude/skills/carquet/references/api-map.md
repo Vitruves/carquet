@@ -45,6 +45,7 @@ Every public function of `include/carquet/carquet.h` (v0.7.x), grouped by task. 
 | `carquet_schema_max_rep_level` | `int16_t` | `const carquet_schema_t* schema, int32_t leaf_index` | Get the accumulated maximum repetition level for a leaf column. |
 | `carquet_schema_node_name` | `const char*` | `const carquet_schema_node_t* node` | Get the name of a schema node. |
 | `carquet_schema_node_is_leaf` | `bool` | `const carquet_schema_node_t* node` | Check if a schema node is a leaf (column) or group. |
+| `carquet_schema_node_num_children` | `int32_t` | `const carquet_schema_node_t* node` | Get the number of direct children of a schema node (0 for a leaf). |
 | `carquet_schema_node_physical_type` | `carquet_physical_type_t` | `const carquet_schema_node_t* node` | Get the physical type of a leaf node. |
 | `carquet_schema_node_logical_type` | `const carquet_logical_type_t*` | `const carquet_schema_node_t* node` | Get the logical type annotation of a node. |
 | `carquet_schema_node_repetition` | `carquet_field_repetition_t` | `const carquet_schema_node_t* node` | Get the repetition level of a node. |

@@ -494,13 +494,16 @@ static int test_mixed_schema_structure(void) {
     /* Verify element types */
     const carquet_schema_node_t* root = carquet_schema_get_element(schema, 0);
     assert(!carquet_schema_node_is_leaf(root));
+    assert(carquet_schema_node_num_children(root) == 2);
 
     const carquet_schema_node_t* id_node = carquet_schema_get_element(schema, 1);
     assert(carquet_schema_node_is_leaf(id_node));
+    assert(carquet_schema_node_num_children(id_node) == 0);
     assert(carquet_schema_node_physical_type(id_node) == CARQUET_PHYSICAL_INT32);
 
     const carquet_schema_node_t* addr_node = carquet_schema_get_element(schema, 2);
     assert(!carquet_schema_node_is_leaf(addr_node));
+    assert(carquet_schema_node_num_children(addr_node) == 2);
     assert(carquet_schema_node_repetition(addr_node) == CARQUET_REPETITION_OPTIONAL);
 
     carquet_schema_free(schema);
@@ -559,12 +562,18 @@ static int test_schema_metadata_roundtrip(void) {
     /* Verify element names */
     const carquet_schema_node_t* root = carquet_schema_get_element(rs, 0);
     assert(strcmp(carquet_schema_node_name(root), "schema") == 0);
+    assert(carquet_schema_node_num_children(root) == 2);
 
     /* Verify group is preserved */
     const carquet_schema_node_t* data_group = carquet_schema_get_element(rs, 2);
     assert(!carquet_schema_node_is_leaf(data_group));
+    assert(carquet_schema_node_num_children(data_group) == 1);
     assert(strcmp(carquet_schema_node_name(data_group), "data") == 0);
     assert(carquet_schema_node_repetition(data_group) == CARQUET_REPETITION_OPTIONAL);
+
+    const carquet_schema_node_t* val_leaf = carquet_schema_get_element(rs, 3);
+    assert(carquet_schema_node_is_leaf(val_leaf));
+    assert(carquet_schema_node_num_children(val_leaf) == 0);
 
     /* Verify levels preserved through serialization */
     assert(carquet_schema_max_def_level(rs, 0) == 0);  /* id */

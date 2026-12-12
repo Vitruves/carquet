@@ -1174,6 +1174,21 @@ CARQUET_API CARQUET_PURE CARQUET_NONNULL(1)
 bool carquet_schema_node_is_leaf(const carquet_schema_node_t* node);
 
 /**
+ * @brief Get the number of direct children of a schema node.
+ *
+ * Parquet schemas are stored in depth-first pre-order; together with
+ * carquet_schema_num_elements() and carquet_schema_get_element(), this
+ * allows reconstructing the full schema tree from the public API.
+ *
+ * @param[in] node Schema node to query
+ * @return Number of direct children for a group node, or 0 for a leaf node
+ *
+ * @note Thread-safe: Yes (read-only)
+ */
+CARQUET_API CARQUET_PURE CARQUET_NONNULL(1)
+int32_t carquet_schema_node_num_children(const carquet_schema_node_t* node);
+
+/**
  * @brief Get the physical type of a leaf node.
  *
  * @param[in] node Schema node (must be a leaf)

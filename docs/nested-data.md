@@ -126,6 +126,7 @@ Use schema introspection when you need to validate generated level streams or ma
 - `carquet_schema_get_element()`
 - `carquet_schema_node_name()`
 - `carquet_schema_node_is_leaf()`
+- `carquet_schema_node_num_children()`
 - `carquet_schema_node_physical_type()`
 - `carquet_schema_node_logical_type()`
 - `carquet_schema_node_repetition()`

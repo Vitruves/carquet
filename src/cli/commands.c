@@ -387,14 +387,11 @@ int cmd_schema(const char* path) {
     /* Element 0 is root "schema", its children count tells us how many
      * top-level elements follow */
     const carquet_schema_node_t* root = carquet_schema_get_element(schema, 0);
-    /* Get num_children from internal struct */
-    const parquet_schema_element_t* root_elem = (const parquet_schema_element_t*)root;
-    depth_stack[0] = root_elem->num_children;
+    depth_stack[0] = root ? carquet_schema_node_num_children(root) : 0;
     depth = 1;
 
     for (int32_t i = 1; i < n; i++) {
         const carquet_schema_node_t* node = carquet_schema_get_element(schema, i);
-        const parquet_schema_element_t* elem = (const parquet_schema_element_t*)node;
 
         /* Indent */
         for (int d = 0; d < depth; d++) printf("  ");
@@ -434,7 +431,7 @@ int cmd_schema(const char* path) {
             /* Push children count */
             if (depth < 63) {
                 depth++;
-                depth_stack[depth - 1] = elem->num_children;
+                depth_stack[depth - 1] = carquet_schema_node_num_children(node);
             }
             continue; /* Don't decrement children count yet */
         }
