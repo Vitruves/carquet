@@ -180,6 +180,8 @@ struct carquet_column_reader {
      * batch is consumed. We accumulate them in a singly linked list that
      * is flushed on row-group reset and column-reader free. */
     struct carquet_retained_page* retained_pages;
+    /* Bytes held on retained_pages. */
+    size_t retained_total;
 
     /* Current page state for partial reads */
     bool page_loaded;           /* Is a page currently loaded? */
