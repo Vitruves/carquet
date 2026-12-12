@@ -58,7 +58,7 @@
 
 | | |
 |---|---|
-| <img src="res/img/icons/fast.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **Fast** | Writes **2.3–10.6x faster** than Arrow C++ and reads compressed data **1.5–2.1x faster** from the very same file (Apple M3, 10M rows); with a codec, reads are also **3.0–4.4x faster** than polars and **2.9–4.3x faster** than DuckDB. Uncompressed reads are served straight from the mmap in **0.26 ms**. |
+| <img src="res/img/icons/fast.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **Fast** | Writes **1.8–11.2x faster** than Arrow C++ and reads compressed data **1.7–2.6x faster** from the very same file (Apple M3, 10M rows); with a codec, reads are also **3.8–5.5x faster** than polars and **3.7–5.3x faster** than DuckDB. Uncompressed reads are served straight from the mmap in **0.27 ms**. |
 | <img src="res/img/icons/simd.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **SIMD** | 30+ hand-written vector kernels for **SSE4.2, AVX, AVX2, AVX-512, NEON and SVE**: bit-unpacking and RLE levels, dictionary gathers, byte-stream split, min/max statistics, null bitmaps, Snappy / LZ4 match copies. One portable binary picks the widest kernel at runtime, with a scalar fallback. |
 | <img src="res/img/icons/small.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **Small** | Pure C11, a **~500 KB** library (Arrow C++: 50 MB+). Four compression dependencies (zstd, zlib, lz4, brotli), fetched automatically when missing. Builds in under a minute with a single `make` or `xmake`. |
 | <img src="res/img/icons/complete.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **Complete** | All physical types and encodings, Snappy / GZIP / LZ4 / ZSTD / Brotli, V1 + V2 pages, nested schemas at any depth, bloom filters, page indexes, statistics-based pruning, append. [Full matrix ↓](#parquet-feature-support) |
@@ -99,16 +99,16 @@ Speed-up of carquet over Arrow C++ at 10M rows (higher = carquet faster):
 | | ARM · Apple M3 | | x86 · Windows (Haswell, MSVC) | | x86 · Linux (EPYC 8124P) | |
 |---|---:|---:|---:|---:|---:|---:|
 | **Codec** | **Write** | **Read** | **Write** | **Read** | **Write** | **Read** |
-| snappy | **7.24x** | **2.68x** | **3.39x** | **1.17x** | **8.70x** | **3.68x** |
-| zstd | **10.6x** | **3.14x** | **3.83x** | **1.13x** | **13.7x** | **2.80x** |
-| lz4 | **6.01x** | **1.88x** | **2.96x** | **1.05x** | **8.91x** | **1.91x** |
-| none | **2.32x** | **55.9x**\* | **2.10x** | **62.0x**\* | **5.16x** | **20.3x**\* |
+| snappy | **7.52x** | **3.16x** | **3.39x** | **1.17x** | **8.70x** | **3.68x** |
+| zstd | **11.2x** | **3.91x** | **3.83x** | **1.13x** | **13.7x** | **2.80x** |
+| lz4 | **8.36x** | **2.40x** | **2.96x** | **1.05x** | **8.91x** | **1.91x** |
+| none | **1.80x** | **53.9x**\* | **2.10x** | **62.0x**\* | **5.16x** | **20.3x**\* |
 
 </div>
 
-<sub>\* mmap zero-copy path. Apple M3: carquet 0.9.0 vs Arrow C++ 26.0.1 (2026-11-22). Linux: carquet 0.9.1 vs Arrow C++ 26.0.1 (2026-12-10, files on tmpfs). Windows: carquet 0.7.3 vs Arrow C++ 24.0.0 (2026-11-02), not re-measured since. With a codec carquet dictionary-encodes the two integer columns on its own, which Arrow C++ is asked not to do here (see the methodology).</sub>
+<sub>\* mmap zero-copy path. Apple M3: carquet 0.9.1 vs Arrow C++ 26.0.1 (2026-12-12). Linux: carquet 0.9.1 vs Arrow C++ 26.0.1 (2026-12-10, files on tmpfs). Windows: carquet 0.7.3 vs Arrow C++ 24.0.0 (2026-11-02), not re-measured since. With a codec carquet dictionary-encodes the two integer columns on its own, which Arrow C++ is asked not to do here (see the methodology).</sub>
 
-Compressed reads decode every value, and on Linux and macOS both libraries link the same system lz4 / zstd, so codec speed is identical. The fairest comparison is the **same-file cross-read** (both libraries read the exact same file): carquet is **1.5–2.1x faster** than Arrow C++ on M3 (2.0–3.8x faster than polars), 1.6–3.2x on Linux (1.1–4.5x faster than polars) and 1.04–1.30x on the Windows VM, whose cold reads are bound by the virtual disk.
+Compressed reads decode every value, and on Linux and macOS both libraries link the same system lz4 / zstd, so codec speed is identical. The fairest comparison is the **same-file cross-read** (both libraries read the exact same file): carquet is **1.7–2.6x faster** than Arrow C++ on M3 (2.3–4.7x faster than polars), 1.6–3.2x on Linux (1.1–4.5x faster than polars) and 1.04–1.30x on the Windows VM, whose cold reads are bound by the virtual disk.
 
 <details>
 <summary><b>Benchmark methodology</b></summary>
@@ -410,7 +410,7 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 <br/>
 
-*Carquet 0.9.0, MacBook Air M3, 16GB RAM, macOS 26.5, Arrow C++ 26.0.1, PyArrow 26.0.1, fastparquet 2026.9.0, polars 2.1.0, DuckDB 2.0.0, ZSTD level 1, measured on 2026-11-22. Raw report: [`site/bench.json`](site/bench.json).*
+*Carquet 0.9.1, MacBook Air M3, 16GB RAM, macOS 26.5, Arrow C++ 26.0.1, PyArrow 26.0.1, fastparquet 2026.9.0, polars 2.1.0, DuckDB 2.0.0, ZSTD level 1, measured on 2026-12-12. Raw report: [`site/bench.json`](site/bench.json).*
 
 ##### 10M rows vs Arrow C++
 
@@ -418,10 +418,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | Arrow C++ Write | W ratio | Carquet Read | Arrow C++ Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **46.5ms** | 108ms | **2.32x** | **0.26ms** | 14.5ms | **55.9x**\* | 190.7MB |
-| snappy | **30.4ms** | 220ms | **7.24x** | **8.19ms** | 21.9ms | **2.68x** | 94.9MB |
-| zstd | **31.3ms** | 332ms | **10.6x** | **8.77ms** | 27.5ms | **3.14x** | 91.2MB |
-| lz4 | **40.3ms** | 242ms | **6.01x** | **9.12ms** | 17.1ms | **1.88x** | 95.0MB |
+| none | **60.0ms** | 108ms | **1.80x** | **0.27ms** | 14.5ms | **53.9x**\* | 190.7MB |
+| snappy | **29.2ms** | 220ms | **7.52x** | **6.94ms** | 21.9ms | **3.16x** | 94.9MB |
+| zstd | **29.7ms** | 332ms | **11.2x** | **7.04ms** | 27.5ms | **3.91x** | 91.2MB |
+| lz4 | **29.0ms** | 242ms | **8.36x** | **7.13ms** | 17.1ms | **2.40x** | 95.0MB |
 
 </div>
 
@@ -433,10 +433,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | Arrow C++ Write | W ratio | Carquet Read | Arrow C++ Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **5.60ms** | 11.6ms | **2.08x** | **0.05ms** | 1.55ms | **31.0x**\* | 19.1MB |
-| snappy | **3.99ms** | 23.0ms | **5.77x** | **0.90ms** | 2.43ms | **2.70x** | 10.6MB |
-| zstd | **4.23ms** | 33.3ms | **7.87x** | **1.18ms** | 3.02ms | **2.56x** | 9.74MB |
-| lz4 | **3.85ms** | 24.1ms | **6.26x** | **0.91ms** | 1.82ms | **2.00x** | 10.6MB |
+| none | **5.57ms** | 11.6ms | **2.09x** | **0.05ms** | 1.55ms | **31.0x**\* | 19.1MB |
+| snappy | **4.06ms** | 23.0ms | **5.67x** | **1.14ms** | 2.43ms | **2.13x** | 10.6MB |
+| zstd | **4.56ms** | 33.3ms | **7.30x** | **1.13ms** | 3.02ms | **2.67x** | 9.74MB |
+| lz4 | **4.34ms** | 24.1ms | **5.56x** | **0.87ms** | 1.82ms | **2.09x** | 10.6MB |
 
 </div>
 
@@ -448,10 +448,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | Arrow C++ Write | W ratio | Carquet Read | Arrow C++ Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **1.01ms** | 1.58ms | **1.56x** | **0.02ms** | 0.22ms | **11.0x**\* | 1.91MB |
-| snappy | **1.20ms** | 2.47ms | **2.06x** | **0.28ms** | 0.84ms | **3.00x** | 1.06MB |
-| zstd | **1.24ms** | 3.39ms | **2.73x** | **0.36ms** | 1.23ms | **3.42x** | 0.97MB |
-| lz4 | **1.17ms** | 2.51ms | **2.15x** | **0.25ms** | 0.58ms | **2.32x** | 1.06MB |
+| none | **1.01ms** | 1.58ms | **1.56x** | **0.01ms** | 0.22ms | **22.0x**\* | 1.91MB |
+| snappy | **1.00ms** | 2.47ms | **2.47x** | **0.22ms** | 0.84ms | **3.82x** | 1.06MB |
+| zstd | **1.14ms** | 3.39ms | **2.97x** | **0.22ms** | 1.23ms | **5.59x** | 0.97MB |
+| lz4 | **0.94ms** | 2.51ms | **2.67x** | **0.16ms** | 0.58ms | **3.62x** | 1.06MB |
 
 </div>
 
@@ -463,10 +463,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | PyArrow Write | W ratio | Carquet Read | PyArrow Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **46.5ms** | 156ms | **3.35x** | **0.26ms** | 25.2ms | **96.9x**\* | 190.7MB |
-| snappy | **30.4ms** | 259ms | **8.52x** | **8.19ms** | 38.2ms | **4.67x** | 94.9MB |
-| zstd | **31.3ms** | 383ms | **12.2x** | **8.77ms** | 40.8ms | **4.65x** | 91.2MB |
-| lz4 | **40.3ms** | 283ms | **7.01x** | **9.12ms** | 28.1ms | **3.08x** | 95.0MB |
+| none | **60.0ms** | 156ms | **2.60x** | **0.27ms** | 25.2ms | **93.3x**\* | 190.7MB |
+| snappy | **29.2ms** | 259ms | **8.85x** | **6.94ms** | 38.2ms | **5.51x** | 94.9MB |
+| zstd | **29.7ms** | 383ms | **12.9x** | **7.04ms** | 40.8ms | **5.79x** | 91.2MB |
+| lz4 | **29.0ms** | 283ms | **9.76x** | **7.13ms** | 28.1ms | **3.95x** | 95.0MB |
 
 </div>
 
@@ -478,10 +478,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | PyArrow Write | W ratio | Carquet Read | PyArrow Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **5.60ms** | 16.8ms | **3.00x** | **0.05ms** | 2.68ms | **53.6x**\* | 19.1MB |
-| snappy | **3.99ms** | 26.8ms | **6.72x** | **0.90ms** | 3.68ms | **4.09x** | 10.6MB |
-| zstd | **4.23ms** | 38.4ms | **9.09x** | **1.18ms** | 3.78ms | **3.20x** | 9.74MB |
-| lz4 | **3.85ms** | 27.8ms | **7.22x** | **0.91ms** | 2.90ms | **3.19x** | 10.6MB |
+| none | **5.57ms** | 16.8ms | **3.02x** | **0.05ms** | 2.68ms | **53.6x**\* | 19.1MB |
+| snappy | **4.06ms** | 26.8ms | **6.61x** | **1.14ms** | 3.68ms | **3.23x** | 10.6MB |
+| zstd | **4.56ms** | 38.4ms | **8.43x** | **1.13ms** | 3.78ms | **3.35x** | 9.74MB |
+| lz4 | **4.34ms** | 27.8ms | **6.40x** | **0.87ms** | 2.90ms | **3.33x** | 10.6MB |
 
 </div>
 
@@ -493,10 +493,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | PyArrow Write | W ratio | Carquet Read | PyArrow Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **1.01ms** | 1.95ms | **1.93x** | **0.02ms** | 0.25ms | **12.5x**\* | 1.91MB |
-| snappy | **1.20ms** | 2.80ms | **2.33x** | **0.28ms** | 0.63ms | **2.25x** | 1.06MB |
-| zstd | **1.24ms** | 3.80ms | **3.06x** | **0.36ms** | 0.69ms | **1.92x** | 0.97MB |
-| lz4 | **1.17ms** | 2.89ms | **2.47x** | **0.25ms** | 0.42ms | **1.68x** | 1.06MB |
+| none | **1.01ms** | 1.95ms | **1.93x** | **0.01ms** | 0.25ms | **25.0x**\* | 1.91MB |
+| snappy | **1.00ms** | 2.80ms | **2.80x** | **0.22ms** | 0.63ms | **2.86x** | 1.06MB |
+| zstd | **1.14ms** | 3.80ms | **3.33x** | **0.22ms** | 0.69ms | **3.14x** | 0.97MB |
+| lz4 | **0.94ms** | 2.89ms | **3.07x** | **0.16ms** | 0.42ms | **2.62x** | 1.06MB |
 
 </div>
 
@@ -508,10 +508,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | fastparquet Write | W ratio | Carquet Read | fastparquet Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **46.5ms** | 56.2ms | **1.21x** | **0.26ms** | 49.0ms | **188.4x**\* | 190.7MB |
-| snappy | **30.4ms** | 194ms | **6.40x** | **8.19ms** | 101ms | **12.3x** | 94.9MB |
-| zstd | **31.3ms** | 322ms | **10.3x** | **8.77ms** | 183ms | **20.8x** | 91.2MB |
-| lz4 | **40.3ms** | 233ms | **5.78x** | **9.12ms** | 53.6ms | **5.88x** | 95.0MB |
+| none | 60.0ms | **56.2ms** | 0.94x | **0.27ms** | 49.0ms | **181.4x**\* | 190.7MB |
+| snappy | **29.2ms** | 194ms | **6.65x** | **6.94ms** | 101ms | **14.5x** | 94.9MB |
+| zstd | **29.7ms** | 322ms | **10.8x** | **7.04ms** | 183ms | **25.9x** | 91.2MB |
+| lz4 | **29.0ms** | 233ms | **8.04x** | **7.13ms** | 53.6ms | **7.52x** | 95.0MB |
 
 </div>
 
@@ -523,10 +523,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | fastparquet Write | W ratio | Carquet Read | fastparquet Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **5.60ms** | 7.38ms | **1.32x** | **0.05ms** | 2.90ms | **58.0x**\* | 19.1MB |
-| snappy | **3.99ms** | 21.3ms | **5.33x** | **0.90ms** | 9.94ms | **11.0x** | 10.6MB |
-| zstd | **4.23ms** | 32.4ms | **7.65x** | **1.18ms** | 17.7ms | **15.0x** | 9.74MB |
-| lz4 | **3.85ms** | 20.9ms | **5.42x** | **0.91ms** | 5.01ms | **5.51x** | 10.6MB |
+| none | **5.57ms** | 7.38ms | **1.32x** | **0.05ms** | 2.90ms | **58.0x**\* | 19.1MB |
+| snappy | **4.06ms** | 21.3ms | **5.24x** | **1.14ms** | 9.94ms | **8.72x** | 10.6MB |
+| zstd | **4.56ms** | 32.4ms | **7.10x** | **1.13ms** | 17.7ms | **15.7x** | 9.74MB |
+| lz4 | **4.34ms** | 20.9ms | **4.80x** | **0.87ms** | 5.01ms | **5.76x** | 10.6MB |
 
 </div>
 
@@ -538,10 +538,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | fastparquet Write | W ratio | Carquet Read | fastparquet Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | 1.01ms | **1.00ms** | 0.99x | **0.02ms** | 0.49ms | **24.5x**\* | 1.91MB |
-| snappy | **1.20ms** | 2.26ms | **1.88x** | **0.28ms** | 1.11ms | **3.96x** | 1.06MB |
-| zstd | **1.24ms** | 3.21ms | **2.59x** | **0.36ms** | 1.98ms | **5.50x** | 0.97MB |
-| lz4 | **1.17ms** | 2.15ms | **1.84x** | **0.25ms** | 0.67ms | **2.68x** | 1.06MB |
+| none | 1.01ms | **1.00ms** | 0.99x | **0.01ms** | 0.49ms | **49.0x**\* | 1.91MB |
+| snappy | **1.00ms** | 2.26ms | **2.26x** | **0.22ms** | 1.11ms | **5.05x** | 1.06MB |
+| zstd | **1.14ms** | 3.21ms | **2.82x** | **0.22ms** | 1.98ms | **9.00x** | 0.97MB |
+| lz4 | **0.94ms** | 2.15ms | **2.29x** | **0.16ms** | 0.67ms | **4.19x** | 1.06MB |
 
 </div>
 
@@ -553,10 +553,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | polars Write | W ratio | Carquet Read | polars Read | R ratio | Carquet Size | polars Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | 46.5ms | **37.5ms** | 0.81x | **0.26ms** | 27.6ms | **106.2x**\* | 190.7MB | 105.1MB |
-| snappy | **30.4ms** | 37.8ms | **1.25x** | **8.19ms** | 27.4ms | **3.35x** | 94.9MB | 103.8MB |
-| zstd | **31.3ms** | 45.9ms | **1.47x** | **8.77ms** | 38.6ms | **4.40x** | 91.2MB | 98.1MB |
-| lz4 | 40.3ms | **38.9ms** | 0.96x | **9.12ms** | 27.4ms | **3.00x** | 95.0MB | 104.2MB |
+| none | 60.0ms | **37.5ms** | 0.63x | **0.27ms** | 27.6ms | **102.2x**\* | 190.7MB | 105.1MB |
+| snappy | **29.2ms** | 37.8ms | **1.29x** | **6.94ms** | 27.4ms | **3.96x** | 94.9MB | 103.8MB |
+| zstd | **29.7ms** | 45.9ms | **1.54x** | **7.04ms** | 38.6ms | **5.48x** | 91.2MB | 98.1MB |
+| lz4 | **29.0ms** | 38.9ms | **1.34x** | **7.13ms** | 27.4ms | **3.84x** | 95.0MB | 104.2MB |
 
 </div>
 
@@ -568,10 +568,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | polars Write | W ratio | Carquet Read | polars Read | R ratio | Carquet Size | polars Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | 5.60ms | **4.16ms** | 0.74x | **0.05ms** | 2.67ms | **53.4x**\* | 19.1MB | 12.6MB |
-| snappy | **3.99ms** | 4.44ms | **1.11x** | **0.90ms** | 2.87ms | **3.19x** | 10.6MB | 11.5MB |
-| zstd | **4.23ms** | 5.32ms | **1.26x** | **1.18ms** | 3.82ms | **3.24x** | 9.74MB | 10.1MB |
-| lz4 | **3.85ms** | 4.41ms | **1.15x** | **0.91ms** | 2.77ms | **3.04x** | 10.6MB | 11.5MB |
+| none | 5.57ms | **4.16ms** | 0.75x | **0.05ms** | 2.67ms | **53.4x**\* | 19.1MB | 12.6MB |
+| snappy | **4.06ms** | 4.44ms | **1.09x** | **1.14ms** | 2.87ms | **2.52x** | 10.6MB | 11.5MB |
+| zstd | **4.56ms** | 5.32ms | **1.17x** | **1.13ms** | 3.82ms | **3.38x** | 9.74MB | 10.1MB |
+| lz4 | **4.34ms** | 4.41ms | **1.02x** | **0.87ms** | 2.77ms | **3.18x** | 10.6MB | 11.5MB |
 
 </div>
 
@@ -583,10 +583,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | polars Write | W ratio | Carquet Read | polars Read | R ratio | Carquet Size | polars Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | 1.01ms | **0.68ms** | 0.67x | **0.02ms** | 0.32ms | **16.0x**\* | 1.91MB | 1.26MB |
-| snappy | 1.20ms | **0.90ms** | 0.75x | **0.28ms** | 0.43ms | **1.54x** | 1.06MB | 1.15MB |
-| zstd | 1.24ms | **1.04ms** | 0.84x | **0.36ms** | 1.01ms | **2.81x** | 0.97MB | 1.01MB |
-| lz4 | 1.17ms | **0.93ms** | 0.79x | **0.25ms** | 0.42ms | **1.68x** | 1.06MB | 1.15MB |
+| none | 1.01ms | **0.68ms** | 0.67x | **0.01ms** | 0.32ms | **32.0x**\* | 1.91MB | 1.26MB |
+| snappy | 1.00ms | **0.90ms** | 0.90x | **0.22ms** | 0.43ms | **1.95x** | 1.06MB | 1.15MB |
+| zstd | 1.14ms | **1.04ms** | 0.91x | **0.22ms** | 1.01ms | **4.59x** | 0.97MB | 1.01MB |
+| lz4 | 0.94ms | **0.93ms** | 0.99x | **0.16ms** | 0.42ms | **2.62x** | 1.06MB | 1.15MB |
 
 </div>
 
@@ -598,10 +598,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | DuckDB Write | W ratio | Carquet Read | DuckDB Read | R ratio | Carquet Size | DuckDB Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **46.5ms** | 116ms | **2.49x** | **0.26ms** | 24.5ms | **94.4x**\* | 190.7MB | 105.7MB |
-| snappy | **30.4ms** | 119ms | **3.91x** | **8.19ms** | 31.5ms | **3.84x** | 94.9MB | 104.5MB |
-| zstd | **31.3ms** | 133ms | **4.25x** | **8.77ms** | 37.5ms | **4.28x** | 91.2MB | 99.1MB |
-| lz4 | **40.3ms** | 119ms | **2.94x** | **9.12ms** | 26.7ms | **2.92x** | 95.0MB | 104.9MB |
+| none | **60.0ms** | 116ms | **1.93x** | **0.27ms** | 24.5ms | **90.9x**\* | 190.7MB | 105.7MB |
+| snappy | **29.2ms** | 119ms | **4.07x** | **6.94ms** | 31.5ms | **4.53x** | 94.9MB | 104.5MB |
+| zstd | **29.7ms** | 133ms | **4.47x** | **7.04ms** | 37.5ms | **5.33x** | 91.2MB | 99.1MB |
+| lz4 | **29.0ms** | 119ms | **4.09x** | **7.13ms** | 26.7ms | **3.74x** | 95.0MB | 104.9MB |
 
 </div>
 
@@ -613,10 +613,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | DuckDB Write | W ratio | Carquet Read | DuckDB Read | R ratio | Carquet Size | DuckDB Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **5.60ms** | 10.2ms | **1.82x** | **0.05ms** | 3.05ms | **61.0x**\* | 19.1MB | 16.1MB |
-| snappy | **3.99ms** | 10.4ms | **2.61x** | **0.90ms** | 3.70ms | **4.11x** | 10.6MB | 12.3MB |
-| zstd | **4.23ms** | 11.3ms | **2.68x** | **1.18ms** | 5.16ms | **4.37x** | 9.74MB | 9.92MB |
-| lz4 | **3.85ms** | 10.6ms | **2.75x** | **0.91ms** | 3.04ms | **3.34x** | 10.6MB | 12.3MB |
+| none | **5.57ms** | 10.2ms | **1.83x** | **0.05ms** | 3.05ms | **61.0x**\* | 19.1MB | 16.1MB |
+| snappy | **4.06ms** | 10.4ms | **2.56x** | **1.14ms** | 3.70ms | **3.25x** | 10.6MB | 12.3MB |
+| zstd | **4.56ms** | 11.3ms | **2.49x** | **1.13ms** | 5.16ms | **4.57x** | 9.74MB | 9.92MB |
+| lz4 | **4.34ms** | 10.6ms | **2.44x** | **0.87ms** | 3.04ms | **3.49x** | 10.6MB | 12.3MB |
 
 </div>
 
@@ -628,10 +628,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | DuckDB Write | W ratio | Carquet Read | DuckDB Read | R ratio | Carquet Size | DuckDB Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **1.01ms** | 1.79ms | **1.77x** | **0.02ms** | 0.54ms | **27.0x**\* | 1.91MB | 1.61MB |
-| snappy | **1.20ms** | 2.43ms | **2.03x** | **0.28ms** | 0.93ms | **3.32x** | 1.06MB | 1.23MB |
-| zstd | **1.24ms** | 3.40ms | **2.74x** | **0.36ms** | 1.59ms | **4.42x** | 0.97MB | 0.99MB |
-| lz4 | **1.17ms** | 2.75ms | **2.35x** | **0.25ms** | 0.72ms | **2.88x** | 1.06MB | 1.23MB |
+| none | **1.01ms** | 1.79ms | **1.77x** | **0.01ms** | 0.54ms | **54.0x**\* | 1.91MB | 1.61MB |
+| snappy | **1.00ms** | 2.43ms | **2.43x** | **0.22ms** | 0.93ms | **4.23x** | 1.06MB | 1.23MB |
+| zstd | **1.14ms** | 3.40ms | **2.98x** | **0.22ms** | 1.59ms | **7.23x** | 0.97MB | 0.99MB |
+| lz4 | **0.94ms** | 2.75ms | **2.93x** | **0.16ms** | 0.72ms | **4.50x** | 1.06MB | 1.23MB |
 
 </div>
 
@@ -645,14 +645,14 @@ Both libraries read the **same** Parquet file, the fairest apples-to-apples comp
 
 | Codec | Writer | Carquet Read | Arrow C++ Read | Ratio |
 |-------|--------|-------------|----------------|-------|
-| none | Carquet | **0.28ms** | 16.4ms | **58.4x**\* |
-| none | Arrow | **0.91ms** | 14.0ms | **15.3x**\* |
-| snappy | Carquet | **8.08ms** | 17.1ms | **2.12x** |
-| snappy | Arrow | **12.4ms** | 23.4ms | **1.88x** |
-| zstd | Carquet | **9.40ms** | 18.3ms | **1.95x** |
-| zstd | Arrow | **20.3ms** | 29.8ms | **1.47x** |
-| lz4 | Carquet | **9.17ms** | 18.4ms | **2.01x** |
-| lz4 | Arrow | **9.62ms** | 17.1ms | **1.78x** |
+| none | Carquet | **0.25ms** | 16.4ms | **65.4x**\* |
+| none | Arrow | **0.93ms** | 14.0ms | **15.0x**\* |
+| snappy | Carquet | **6.75ms** | 17.1ms | **2.54x** |
+| snappy | Arrow | **13.9ms** | 23.4ms | **1.68x** |
+| zstd | Carquet | **7.58ms** | 18.3ms | **2.42x** |
+| zstd | Arrow | **17.5ms** | 29.8ms | **1.70x** |
+| lz4 | Carquet | **7.07ms** | 18.4ms | **2.61x** |
+| lz4 | Arrow | **9.17ms** | 17.1ms | **1.86x** |
 
 </div>
 
@@ -666,14 +666,14 @@ Each library reads the file carquet's benchmark writes and the file polars write
 
 | Codec | Writer | Carquet Read | polars Read | Ratio | File |
 |-------|--------|-------------|-------------|-------|------|
-| none | Carquet | **0.29ms** | 30.0ms | **103.6x**\* | 190.7MB |
-| none | polars | **9.53ms** | 23.3ms | **2.45x** | 105.1MB |
-| snappy | Carquet | **8.34ms** | 31.6ms | **3.79x** | 94.9MB |
-| snappy | polars | **11.0ms** | 24.7ms | **2.24x** | 103.8MB |
-| zstd | Carquet | **8.89ms** | 32.8ms | **3.69x** | 91.2MB |
-| zstd | polars | **17.0ms** | 34.0ms | **2.00x** | 98.1MB |
-| lz4 | Carquet | **8.53ms** | 32.2ms | **3.77x** | 95.0MB |
-| lz4 | polars | **11.2ms** | 24.4ms | **2.17x** | 104.2MB |
+| none | Carquet | **0.25ms** | 30.0ms | **120.1x**\* | 190.7MB |
+| none | polars | **8.39ms** | 23.3ms | **2.78x** | 105.1MB |
+| snappy | Carquet | **6.75ms** | 31.6ms | **4.68x** | 94.9MB |
+| snappy | polars | **9.55ms** | 24.7ms | **2.59x** | 103.8MB |
+| zstd | Carquet | **7.58ms** | 32.8ms | **4.33x** | 91.2MB |
+| zstd | polars | **14.7ms** | 34.0ms | **2.32x** | 98.1MB |
+| lz4 | Carquet | **7.07ms** | 32.2ms | **4.55x** | 95.0MB |
+| lz4 | polars | **9.43ms** | 24.4ms | **2.59x** | 104.2MB |
 
 </div>
 
