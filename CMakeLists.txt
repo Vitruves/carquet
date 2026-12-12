@@ -951,6 +951,9 @@ if(CARQUET_BUILD_TESTS)
     # Module-level dictionary decode for BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY
     add_carquet_test(test_dict_decode tests/test_dict_decode.c)
 
+    # Dictionary pages need a physical type with a value width
+    add_carquet_test(test_boolean_dictionary tests/test_boolean_dictionary.c)
+
     # Signed big-endian ordering of DECIMAL(FLBA/BYTE_ARRAY) min/max statistics
     add_carquet_test(test_decimal_stats tests/test_decimal_stats.c)
 

@@ -1368,6 +1368,14 @@ carquet_status_t carquet_read_dictionary_page(
             break;
     }
 
+    /* BOOLEAN has no dictionary value width. */
+    if (reader->type != CARQUET_PHYSICAL_BYTE_ARRAY && value_size == 0) {
+        CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_PAGE,
+            "Dictionary encoding is not supported for physical type %d",
+            (int)reader->type);
+        return CARQUET_ERROR_INVALID_PAGE;
+    }
+
     reader->dictionary_count = header->num_values;
     reader->dictionary_ownership = ownership;
 
