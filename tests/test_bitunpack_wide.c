@@ -58,6 +58,7 @@ static int test_bitunpack_32_vs_oracle(void) {
     uint32_t got[4200];
     uint32_t exp[4200];
     uint8_t packed[4200 * 4 + 64];
+    uint8_t repacked[4200 * 4 + 2];
 
     for (int bw = 1; bw <= 32; bw++) {
         for (size_t ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
@@ -69,6 +70,16 @@ static int test_bitunpack_32_vs_oracle(void) {
             size_t consumed = carquet_bitunpack_32(packed, count, bw, got);
             oracle_unpack(packed, count, bw, exp);
 
+            /* Repack the oracle values into an unaligned buffer with guards.
+             * Bits past the final value in a partial byte are padding. */
+            repacked[0] = repacked[nbytes + 1] = 0xA5;
+            size_t written = carquet_bitpack_32(exp, count, bw, repacked + 1);
+            size_t bits = count * (size_t)bw;
+            if (written != nbytes || repacked[0] != 0xA5 || repacked[nbytes + 1] != 0xA5 ||
+                memcmp(packed, repacked + 1, bits / 8) != 0 ||
+                ((bits % 8) && ((packed[nbytes - 1] ^ repacked[nbytes]) & ((1u << (bits % 8)) - 1)))) {
+                TEST_FAIL(name, "packed bytes or output bounds differ from oracle");
+            }
             if (consumed != nbytes) {
                 printf("  bw=%d count=%zu consumed=%zu want=%zu\n",
                        bw, count, consumed, nbytes);

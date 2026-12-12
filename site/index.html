@@ -6,7 +6,7 @@
 <title>Carquet · Parquet at the speed of C</title>
 <meta name="description" content="Carquet is a pure C11 library for reading and writing Apache Parquet files. ~500 KB, four dependencies, SIMD everywhere, and faster than Arrow.">
 <meta property="og:title" content="Carquet · Parquet at the speed of C">
-<meta property="og:description" content="A pure C11 Apache Parquet reader and writer. Faster than Arrow C++, PyArrow, fastparquet and DuckDB. make, or pip install carquet.">
+<meta property="og:description" content="A pure C11 Apache Parquet reader and writer. Faster than Arrow C++, PyArrow, polars, DuckDB, Arrow Rust, parquet-go, Parquet Java and Parquet.Net.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://vitruves.github.io/carquet/">
 <meta property="og:image" content="https://vitruves.github.io/carquet/assets/og.png">
@@ -66,7 +66,7 @@
   <section id="bench" class="section">
     <div class="wrap">
       <p class="eyebrow">Benchmarks</p>
-      <h2>Measured against Arrow C++, PyArrow, fastparquet, polars and DuckDB.</h2>
+      <h2>Measured against Arrow C++, PyArrow, polars, DuckDB, Arrow Rust, parquet-go, Parquet Java &amp; Parquet.Net.</h2>
       <p class="sub" id="bench-sub"></p>
 
       <div class="controls">
@@ -79,6 +79,10 @@
           <button type="button" role="tab" data-op="write_ms" aria-selected="false">Write</button>
         </div>
         <div class="seg" role="tablist" aria-label="Rows" id="size-seg"></div>
+        <div class="seg" role="tablist" aria-label="Scale" id="scale-seg">
+          <button type="button" role="tab" data-scale="log" aria-selected="true">Log</button>
+          <button type="button" role="tab" data-scale="linear" aria-selected="false">Linear</button>
+        </div>
       </div>
 
       <div class="legend" id="legend"></div>
@@ -210,7 +214,7 @@ $ cc app.c $(pkg-config --cflags --libs carquet)</code></pre>
 set(CARQUET_BUILD_CLI OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(carquet
     GIT_REPOSITORY https://github.com/Vitruves/carquet.git
-    GIT_TAG        v0.9.1)
+    GIT_TAG        v0.9.2)
 FetchContent_MakeAvailable(carquet)
 target_link_libraries(app PRIVATE carquet)</code></pre>
         </div>

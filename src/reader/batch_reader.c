@@ -29,6 +29,10 @@
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>   /* sysconf(_SC_PAGESIZE) */
+#ifdef __APPLE__
+#include <fcntl.h>    /* fcntl(F_RDADVISE), struct radvisory */
+#include <limits.h>   /* INT_MAX */
+#endif
 #endif
 
 /* SIMD dispatch function for null bitmap construction */
@@ -196,6 +200,12 @@ typedef struct {
     carquet_row_range_list_t ranges;
     bool filter_ranges_valid;
     carquet_offset_index_t** col_offset_indexes;  /* [num_projected], may be NULL entries */
+#if !defined(_WIN32)
+    /* Mapped byte range of this slot's row group, saved so retirement can
+     * release pages via MADV_DONTNEED on very large files. */
+    int64_t mmap_range_lo;
+    int64_t mmap_range_hi;
+#endif
 } rg_slot_t;
 
 /* Forward decl shared with filtered bulk-read task (defined later). */
@@ -367,6 +377,9 @@ struct carquet_batch_reader {
     int32_t* rg_order;            /* pre-filtered list of RG indices */
     int32_t rg_order_len;         /* total filtered RGs */
     int32_t rg_order_next;        /* next RG to submit */
+#ifdef __APPLE__
+    int32_t rg_advise_next;       /* next rg_order index to F_RDADVISE */
+#endif
     bool pipeline_active;         /* multi-RG pipeline enabled */
     /* First failure raised while filling or reading pipeline slots. Slots that
      * were read successfully before it are still served; once the failure is
@@ -1466,6 +1479,9 @@ carquet_batch_reader_t* carquet_batch_reader_create(
         batch_reader->rg_order_len = count;
     }
     batch_reader->rg_order_next = 0;
+#ifdef __APPLE__
+    batch_reader->rg_advise_next = 0;
+#endif
 
     /* ====================================================================
      * Create worker pool + pipeline for compressed mmap multi-RG files
@@ -3146,6 +3162,95 @@ static void pipeline_submit(carquet_batch_reader_t* br, rg_slot_t* slot,
     carquet_worker_pool_submit(br->pool, bulk_read_task, t);
 }
 
+#if !defined(_WIN32)
+/* Compute the byte range [out_lo, out_hi) spanning all projected column chunks
+ * in row group rg_idx, validated against mmap_info->size without signed overflow. */
+static bool compute_rg_byte_range(const carquet_batch_reader_t* br,
+                                  int32_t rg_idx,
+                                  int64_t* out_lo, int64_t* out_hi) {
+    if (!br->reader->mmap_info || rg_idx < 0 ||
+        rg_idx >= br->reader->metadata.num_row_groups) {
+        return false;
+    }
+    uint64_t file_sz = (uint64_t)br->reader->mmap_info->size;
+    const parquet_row_group_t* rg = &br->reader->metadata.row_groups[rg_idx];
+    int64_t range_lo = INT64_MAX;
+    int64_t range_hi = 0;
+
+    for (int32_t i = 0; i < br->num_projected; i++) {
+        int32_t col_idx = br->projected_columns[i];
+        if (col_idx < 0 || col_idx >= rg->num_columns) continue;
+        const parquet_column_chunk_t* chunk = &rg->columns[col_idx];
+        if (!chunk->has_metadata) continue;
+        const parquet_column_metadata_t* cmeta = &chunk->metadata;
+        if (cmeta->total_compressed_size > 0 && cmeta->data_page_offset >= 0) {
+            int64_t lo = cmeta->data_page_offset;
+            if (cmeta->has_dictionary_page_offset &&
+                cmeta->dictionary_page_offset >= 0 &&
+                cmeta->dictionary_page_offset < lo) {
+                lo = cmeta->dictionary_page_offset;
+            }
+            if ((uint64_t)lo <= file_sz &&
+                (uint64_t)cmeta->total_compressed_size <= file_sz - (uint64_t)lo) {
+                int64_t hi = lo + cmeta->total_compressed_size;
+                if (lo < range_lo) range_lo = lo;
+                if (hi > range_hi) range_hi = hi;
+            }
+        }
+    }
+    if (range_lo < range_hi) {
+        *out_lo = range_lo;
+        *out_hi = range_hi;
+        return true;
+    }
+    return false;
+}
+
+#ifdef __APPLE__
+/* Issue async SSD cluster read-ahead via F_RDADVISE. Unlike MADV_WILLNEED on
+ * macOS (which triggers smaller synchronous page-ins on cold mappings),
+ * F_RDADVISE coalesces large NVMe reads asynchronously while workers decode. */
+static void advise_rg_readahead_apple(int fd, int64_t lo, int64_t hi) {
+    while (lo < hi) {
+        int64_t rem = hi - lo;
+        int chunk = (rem > (int64_t)INT_MAX) ? INT_MAX : (int)rem;
+        struct radvisory ra;
+        ra.ra_offset = (off_t)lo;
+        ra.ra_count = chunk;
+        (void)fcntl(fd, F_RDADVISE, &ra);
+        lo += chunk;
+    }
+}
+#endif
+
+/* Only release retired row-group pages on very large mappings (>= 512 MiB) so
+ * small and medium files remain hot in the OS page cache across repeated reads. */
+#define CARQUET_MMAP_STREAM_EVICT_THRESHOLD (512ULL * 1024ULL * 1024ULL)
+
+static void release_rg_mmap_pages(const carquet_batch_reader_t* br, rg_slot_t* slot) {
+    if (slot->mmap_range_lo >= slot->mmap_range_hi) return;
+    int64_t lo = slot->mmap_range_lo;
+    int64_t hi = slot->mmap_range_hi;
+    slot->mmap_range_lo = 0;
+    slot->mmap_range_hi = 0;
+
+    const uint8_t* base = br->reader->mmap_data;
+    if (!base || !br->reader->mmap_info ||
+        br->reader->mmap_info->size < CARQUET_MMAP_STREAM_EVICT_THRESHOLD) {
+        return;
+    }
+    long ps = sysconf(_SC_PAGESIZE);
+    int64_t page_mask = (ps > 0) ? (int64_t)ps - 1 : (int64_t)4095;
+    /* Round inward so boundary pages shared with adjacent row groups stay intact. */
+    int64_t page_lo = (lo + page_mask) & ~page_mask;
+    int64_t page_hi = hi & ~page_mask;
+    if (page_lo < page_hi) {
+        (void)madvise((void*)(uintptr_t)(base + page_lo),
+                      (size_t)(page_hi - page_lo), MADV_DONTNEED);
+    }
+}
+#endif
+
 static void pipeline_fill(carquet_batch_reader_t* br) {
     if (!br->pipeline_active || !br->pool) return;
     /* A failed fill is terminal: do not retry the same row group forever. */
@@ -3335,24 +3440,38 @@ static void pipeline_fill(carquet_batch_reader_t* br) {
          * mmap/munmap pair per slot costs more than it saves.) */
         const uint8_t* slot_data = br->reader->mmap_data;
 #if !defined(_WIN32)
+        slot->mmap_range_lo = 0;
+        slot->mmap_range_hi = 0;
         if (slot_data && br->reader->mmap_info && br->reader->mmap_info->fd >= 0) {
-            /* Find byte range spanning all projected column chunks */
-            int64_t range_lo = INT64_MAX, range_hi = 0;
-            for (int32_t i = 0; i < br->num_projected; i++) {
-                const parquet_column_metadata_t* cmeta = slot->col_readers[i]->col_meta;
-                if (cmeta && cmeta->total_compressed_size > 0 && cmeta->data_page_offset >= 0) {
-                    int64_t lo = cmeta->data_page_offset;
-                    if (cmeta->has_dictionary_page_offset && cmeta->dictionary_page_offset >= 0 &&
-                        cmeta->dictionary_page_offset < lo) {
-                        lo = cmeta->dictionary_page_offset;
+            int64_t range_lo = 0, range_hi = 0;
+            if (compute_rg_byte_range(br, target_rg, &range_lo, &range_hi)) {
+                slot->mmap_range_lo = range_lo;
+                slot->mmap_range_hi = range_hi;
+#ifdef __APPLE__
+                /* Kick off async SSD cluster read-ahead for this RG (if not
+                 * yet advised) and the next RG in rg_order. Skip tiny files
+                 * (< 4 MiB) to avoid extra syscall overhead when warm. */
+                if (br->reader->mmap_info->size >= (4ULL * 1024ULL * 1024ULL)) {
+                    if (br->rg_advise_next < br->rg_order_next) {
+                        br->rg_advise_next = br->rg_order_next;
                     }
-                    int64_t hi = lo + cmeta->total_compressed_size;
-                    if (lo < range_lo) range_lo = lo;
-                    if (hi > range_hi) range_hi = hi;
+                    int32_t advise_target = br->rg_order_next + 1;
+                    if (advise_target >= br->rg_order_len) {
+                        advise_target = br->rg_order_len - 1;
+                    }
+                    while (br->rg_advise_next <= advise_target) {
+                        int32_t adv_rg = br->rg_order[br->rg_advise_next++];
+                        int64_t adv_lo = 0, adv_hi = 0;
+                        if (adv_rg == target_rg) {
+                            adv_lo = range_lo;
+                            adv_hi = range_hi;
+                        } else if (!compute_rg_byte_range(br, adv_rg, &adv_lo, &adv_hi)) {
+                            continue;
+                        }
+                        advise_rg_readahead_apple(br->reader->mmap_info->fd, adv_lo, adv_hi);
+                    }
                 }
-            }
-            if (range_lo < range_hi &&
-                (uint64_t)range_hi <= (uint64_t)br->reader->mmap_info->size) {
+#endif
                 /* madvise wants a page-aligned start; the page is 16K on
                  * Apple Silicon and up to 64K on some Linux arm64/ppc64
                  * configs, so query it at runtime. */
@@ -3971,11 +4090,18 @@ static void batch_reader_reset_pipeline(carquet_batch_reader_t* reader) {
                 slot_release_filter_state(slot, reader->num_projected);
                 slot->rg_index = -1;
             }
+#if !defined(_WIN32)
+            slot->mmap_range_lo = 0;
+            slot->mmap_range_hi = 0;
+#endif
         }
     }
     reader->pipeline_head = 0;
     reader->pipeline_count = 0;
     reader->rg_order_next = 0;
+#ifdef __APPLE__
+    reader->rg_advise_next = 0;
+#endif
     reader->pipeline_dead = false;
     reader->pipeline_error.code = CARQUET_OK;
     reader->pipeline_error.message[0] = '\0';
@@ -4366,6 +4492,9 @@ static carquet_status_t batch_reader_next_impl(
             slot = &batch_reader->pipeline[batch_reader->pipeline_head];
             if (slot->rows_consumed >= slot->total_rows) {
                 /* Current slot exhausted — retire it and advance */
+#if !defined(_WIN32)
+                release_rg_mmap_pages(batch_reader, slot);
+#endif
                 slot->rg_index = -1;
                 slot_release_filter_state(slot, batch_reader->num_projected);
                 batch_reader->pipeline_head = (batch_reader->pipeline_head + 1) % batch_reader->pipeline_depth;

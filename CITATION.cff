@@ -15,8 +15,8 @@ authors:
 repository-code: "https://github.com/Vitruves/carquet"
 url: "https://github.com/Vitruves/carquet"
 license: MIT
-version: 0.9.1
-date-released: "2026-12-10"
+version: 0.9.2
+date-released: "2026-12-12"
 keywords:
   - parquet
   - apache-parquet

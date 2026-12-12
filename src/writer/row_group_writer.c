@@ -54,6 +54,8 @@ extern carquet_status_t carquet_column_writer_finalize(
     int64_t* total_uncompressed_size);
 
 extern int64_t carquet_column_writer_num_values(const carquet_column_writer_internal_t* writer);
+extern carquet_encoding_t carquet_column_writer_data_encoding(
+    const carquet_column_writer_internal_t* writer);
 extern bool carquet_column_writer_has_dictionary_page(
     const carquet_column_writer_internal_t* writer);
 extern int64_t carquet_column_writer_dictionary_page_size(
@@ -301,6 +303,7 @@ static void capture_column_statistics(carquet_row_group_writer_t* writer, int i)
 
 static void capture_dictionary_info(carquet_row_group_writer_t* writer, int i) {
     column_chunk_info_t* info = &writer->column_infos[i];
+    info->encoding = carquet_column_writer_data_encoding(writer->column_writers[i]);
     info->has_dictionary_page =
         carquet_column_writer_has_dictionary_page(writer->column_writers[i]);
     info->dictionary_page_size =
@@ -546,7 +549,10 @@ static carquet_status_t plan_row_group_work(
         int32_t n = (num_threads > 1)
             ? carquet_column_writer_plan_page_tasks(writer->column_writers[i], NULL, 0)
             : 0;
-        if (n > 0 && n > INT32_MAX - total_tasks) n = 0;  /* absurd; go serial */
+        /* A single-page column gains no intra-column parallelism from the
+         * page-task machinery; finalizing it directly as a whole column avoids
+         * scratch page-writer setup and the stitch copy. */
+        if (n <= 1 || n > INT32_MAX - total_tasks) n = 0;
         writer->col_task_counts[i] = n;
         writer->col_task_offsets[i] = total_tasks;
         total_tasks += n;

@@ -127,6 +127,7 @@ extern carquet_status_t carquet_page_writer_add_dictionary_indices(
     const int16_t* def_levels, const int16_t* rep_levels,
     int64_t num_values_total, int64_t num_nulls);
 extern void carquet_page_writer_set_borrow_values(carquet_page_writer_t* writer, bool enabled);
+extern carquet_encoding_t carquet_page_writer_encoding(const carquet_page_writer_t* writer);
 extern void carquet_page_writer_set_encoding(carquet_page_writer_t* writer,
                                              carquet_encoding_t encoding);
 extern bool carquet_page_writer_statistics_enabled(const carquet_page_writer_t* writer);
@@ -229,8 +230,8 @@ typedef struct carquet_column_writer_internal {
     bool use_dictionary;
     bool dict_configured;   /* use_dictionary as configured (restored by reset) */
     /* The dictionary was chosen by the writer, not asked for: each chunk is
-     * sampled before it is encoded and keeps its plain encoding when the
-     * sample shows too few repeated values (dict_probe_resolve). */
+     * sampled before it is encoded and uses PLAIN or BYTE_STREAM_SPLIT if the
+     * sample rules out a dictionary (dict_probe_resolve). */
     bool dict_probe;
     bool dict_probe_done;   /* this chunk has been sampled */
     uint8_t dict_minmax_scratch[16];  /* FLOAT/DOUBLE dictionary min (0..7) / max (8..15) */
@@ -446,7 +447,7 @@ bool carquet_column_writer_defer_eligible(
 /* Make a dictionary column's dictionary conditional on a sample of each
  * chunk (the writer's default for integer columns, as opposed to a
  * dictionary the user asked for, which is always attempted). INT32 / INT64
- * only: their plain encoding is the one the chunk goes back to. */
+ * only: both support PLAIN and BYTE_STREAM_SPLIT. */
 void carquet_column_writer_set_dictionary_probe(
     carquet_column_writer_internal_t* writer, bool enabled) {
     if (writer) {
@@ -509,7 +510,7 @@ void carquet_column_writer_reset(carquet_column_writer_internal_t* writer) {
     if (writer->dict_configured && !writer->use_dictionary) {
         writer->use_dictionary = true;
         carquet_page_writer_set_encoding(writer->page_writer, writer->encoding);
-        /* A probing column that went plain borrowed the deferred stash. */
+        /* A probing column that skipped the dictionary borrowed the deferred stash. */
         writer->defer_encode = false;
     }
     writer->dict_probe_done = false;
@@ -1876,20 +1877,23 @@ static carquet_status_t finalize_dictionary(
 #define DICT_PROBE_SAMPLE (DICT_PROBE_BLOCKS * DICT_PROBE_BLOCK_VALUES)
 #define DICT_PROBE_SLOTS (DICT_PROBE_SAMPLE * 2)   /* power of two */
 
-static bool dict_probe_worthwhile(const carquet_column_writer_internal_t* w) {
+static carquet_encoding_t probe_integer_encoding(const carquet_column_writer_internal_t* w) {
     int64_t n = w->dict_value_count;
     size_t stride = physical_type_stride(w->type, w->type_length);
-    if (n <= 0) return false;   /* no value (empty or all null): plain */
-    if ((stride != 4 && stride != 8) || !w->dict_values.data) return true;
+    if (n <= 0) return CARQUET_ENCODING_PLAIN;   /* no value (empty or all null): plain */
+    if ((stride != 4 && stride != 8) || !w->dict_values.data) {
+        return CARQUET_ENCODING_RLE_DICTIONARY;
+    }
     /* slots[h] = 1 + index of a sampled key, 0 when free. */
     uint64_t* keys = carquet_mem_malloc(DICT_PROBE_SAMPLE * sizeof(uint64_t));
     uint16_t* slots = carquet_mem_calloc(DICT_PROBE_SLOTS, sizeof(uint16_t));
     if (!keys || !slots) {
         carquet_mem_free(keys);
         carquet_mem_free(slots);
-        return true;
+        return CARQUET_ENCODING_RLE_DICTIONARY;
     }
 
+    uint64_t varying = 0;
     int64_t sampled = 0;
     int64_t distinct = 0;
     int64_t blocks = n <= DICT_PROBE_SAMPLE ? 1 : DICT_PROBE_BLOCKS;
@@ -1916,6 +1920,7 @@ static bool dict_probe_worthwhile(const carquet_column_writer_internal_t* w) {
             }
             if (slots[h] == 0) {
                 keys[distinct] = key;
+                varying |= key ^ keys[0];
                 slots[h] = (uint16_t)(distinct + 1);
                 distinct++;
             }
@@ -1930,8 +1935,8 @@ static bool dict_probe_worthwhile(const carquet_column_writer_internal_t* w) {
      * sampled^2 / (2 D) repeats. No repeat at all: assume all distinct. */
     int64_t repeats = sampled - distinct;
     int64_t estimate = distinct;
+    if (repeats == 0) return CARQUET_ENCODING_PLAIN;
     if (sampled < n) {
-        if (repeats == 0) return false;
         int64_t birthday = sampled * sampled / (2 * repeats);
         if (birthday > estimate) estimate = birthday;
         if (estimate > n) estimate = n;
@@ -1941,24 +1946,41 @@ static bool dict_probe_worthwhile(const carquet_column_writer_internal_t* w) {
     while (bit_width < 32 && ((int64_t)1 << bit_width) < estimate) bit_width++;
     uint64_t dict_bytes = (uint64_t)estimate * stride;
     uint64_t plain_bytes = (uint64_t)n * stride;
-    /* A fifth of headroom under the dictionary page limit, past which the
-     * build is abandoned and its work lost. */
-    if (dict_bytes + dict_bytes / 4 > w->dictionary_page_size_limit) return false;
-    uint64_t encoded = dict_bytes + ((uint64_t)n * (uint64_t)bit_width + 7) / 8;
-    return encoded <= plain_bytes - plain_bytes / 4;
+    uint64_t index_bytes = ((uint64_t)n * (uint64_t)bit_width + 7) / 8;
+
+    /* A wide dictionary is expensive for a short chunk. BYTE_STREAM_SPLIT
+     * puts constant bytes in contiguous runs that compress cheaply. Compare
+     * the varying planes with the cost of those same bytes in the dictionary
+     * plus its packed indices. Allow a byte per 16 constant bytes for
+     * run encoding (Snappy uses up to 3 per 64). For heavily repeated
+     * samples the birthday estimate overstates cardinality. */
+    if (sampled == DICT_PROBE_SAMPLE && distinct > sampled / 2) {
+        uint64_t planes = 0;
+        for (; varying; varying >>= 8) planes += (varying & 255) != 0;
+        uint64_t constant_cost = (stride - planes) * (uint64_t)n / 16;
+        if (planes <= stride / 2 &&
+            planes * (uint64_t)(n - estimate) + constant_cost < index_bytes) {
+            return CARQUET_ENCODING_BYTE_STREAM_SPLIT;
+        }
+    }
+
+    /* Allow a fifth of headroom under the dictionary page limit. */
+    if (dict_bytes + dict_bytes / 4 > w->dictionary_page_size_limit ||
+        dict_bytes + index_bytes > plain_bytes - plain_bytes / 4) {
+        return CARQUET_ENCODING_PLAIN;
+    }
+    return CARQUET_ENCODING_RLE_DICTIONARY;
 }
 
-/* Settle a probing column's encoding for this chunk, once, before it is
- * planned or finalized. A chunk that keeps its plain encoding hands its
- * accumulated values and levels to the deferred stash (same layout), so it
- * is encoded exactly like a plain column: page tasks when the row group is
- * finalized in parallel, the serial replay otherwise. */
+/* Choose once per chunk before planning or finalizing. Both non-dictionary
+ * encodings can reuse the accumulated values and levels as a deferred batch. */
 static void dict_probe_resolve(carquet_column_writer_internal_t* writer) {
     if (!writer->dict_probe || !writer->use_dictionary || writer->dict_probe_done) {
         return;
     }
     writer->dict_probe_done = true;
-    if (dict_probe_worthwhile(writer)) return;
+    carquet_encoding_t encoding = probe_integer_encoding(writer);
+    if (encoding == CARQUET_ENCODING_RLE_DICTIONARY) return;
 
     carquet_buffer_t values = writer->deferred_values;
     writer->deferred_values = writer->dict_values;
@@ -1992,7 +2014,7 @@ static void dict_probe_resolve(carquet_column_writer_internal_t* writer) {
 
     writer->use_dictionary = false;
     writer->defer_encode = true;   /* until reset */
-    carquet_page_writer_set_encoding(writer->page_writer, CARQUET_ENCODING_PLAIN);
+    carquet_page_writer_set_encoding(writer->page_writer, encoding);
 }
 
 carquet_status_t carquet_column_writer_finalize(
@@ -2112,6 +2134,11 @@ void carquet_column_writer_get_size_statistics(
     if (rep_len) *rep_len = (int32_t)writer->max_rep_level + 1;
     if (def_level_hist) *def_level_hist = writer->chunk_def_hist;
     if (def_len) *def_len = (int32_t)writer->max_def_level + 1;
+}
+
+carquet_encoding_t carquet_column_writer_data_encoding(
+    const carquet_column_writer_internal_t* writer) {
+    return carquet_page_writer_encoding(writer->page_writer);
 }
 
 bool carquet_column_writer_has_dictionary_page(
@@ -2250,10 +2277,7 @@ static bool parallel_pages_eligible(const carquet_column_writer_internal_t* w) {
     /* Bloom insertion and page-index entries are serial, page-ordered side
      * effects of the eager flush; keep those columns on that path. */
     if (w->bloom_filter || w->column_index || w->offset_index) return false;
-    /* A dictionary column that is not using its dictionary for this chunk
-     * (see dict_probe_resolve) is PLAIN. */
-    carquet_encoding_t encoding =
-        w->dict_configured ? CARQUET_ENCODING_PLAIN : w->encoding;
+    carquet_encoding_t encoding = carquet_column_writer_data_encoding(w);
     if (encoding != CARQUET_ENCODING_PLAIN &&
         encoding != CARQUET_ENCODING_BYTE_STREAM_SPLIT) {
         return false;

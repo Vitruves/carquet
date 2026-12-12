@@ -18,6 +18,10 @@
   --s-fastparquet: #9085e9;
   --s-polars: #c48a12;
   --s-duckdb: #d9578f;
+  --s-arrow-rust: #e85545;
+  --s-parquet-go: #2bb8d6;
+  --s-parquet-java: #85b33d;
+  --s-parquet-net: #7d9bc2;
   --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --sans: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
 }
@@ -149,6 +153,15 @@ h2 { font-size: clamp(28px, 4.2vw, 42px); line-height: 1.12; letter-spacing: -.0
 .col.me .vbar span { color: var(--text); font-weight: 700; font-size: 13.5px; }
 .col.me .vbar { box-shadow: 0 0 28px rgba(224, 106, 23, .35); }
 .col:hover .vbar { filter: brightness(1.2); }
+.grps.dense { gap: 3.5%; padding: 0 1%; }
+.grps.dense .grp { gap: 3px; }
+.grps.dense .vbar { border-radius: 4px 4px 0 0; }
+.grps.dense .vbar span {
+  font-size: 10px; writing-mode: vertical-rl;
+  transform: translateX(-50%) rotate(180deg); bottom: calc(100% + 5px);
+}
+.grps.dense .col.me .vbar span { font-size: 10.5px; }
+.xls.dense { gap: 3.5%; padding: 0 1%; }
 .xls { display: flex; gap: 6%; padding: 0 2%; margin-top: 14px; border-top: 1px solid var(--line-2); padding-top: 14px; }
 .xl { flex: 1; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .xl b { font: 600 13px var(--mono); text-transform: uppercase; letter-spacing: .08em; }
@@ -167,7 +180,7 @@ h2 { font-size: clamp(28px, 4.2vw, 42px); line-height: 1.12; letter-spacing: -.0
 .tip.on { opacity: 1; }
 .tip .m { color: var(--muted); }
 
-.table-view { margin-top: 18px; font-size: 13px; color: var(--text-2); }
+.table-view { margin-top: 18px; font-size: 13px; color: var(--text-2); overflow-x: auto; }
 .table-view summary { cursor: pointer; color: var(--muted); }
 .table-view table { width: 100%; border-collapse: collapse; margin-top: 12px; font-family: var(--mono); font-size: 12.5px; }
 .table-view th, .table-view td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--line); }

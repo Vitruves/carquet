@@ -237,6 +237,26 @@ size_t carquet_bitunpack_32(const uint8_t* input, size_t count,
         return 0;
     }
 
+    /* Byte-aligned widths need no shifts or per-group dispatch. */
+    if (bit_width == 8) {
+        for (size_t j = 0; j < count; j++) values[j] = input[j];
+        return count;
+    }
+#if CARQUET_LITTLE_ENDIAN
+    if (bit_width == 16) {
+        for (size_t j = 0; j < count; j++) {
+            uint16_t v;
+            memcpy(&v, input + j * 2, sizeof(v));
+            values[j] = v;
+        }
+        return count * 2;
+    }
+    if (bit_width == 32 && count) {
+        memcpy(values, input, count * sizeof(*values));
+        return count * sizeof(*values);
+    }
+#endif
+
     size_t bytes_consumed = 0;
     size_t i = 0;
 
@@ -462,10 +482,30 @@ size_t carquet_bitpack_32(const uint32_t* values, size_t count,
     size_t bytes_written = 0;
     size_t i = 0;
 
+    /* Whole-byte widths can narrow directly, including partial groups.
+     * memcpy keeps the 16-bit stores safe for unaligned page data. */
+    if (bit_width == 8) {
+        for (size_t j = 0; j < count; j++) output[j] = (uint8_t)values[j];
+        return count;
+    }
+#if CARQUET_LITTLE_ENDIAN
+    if (bit_width == 16) {
+        for (size_t j = 0; j < count; j++) {
+            uint16_t v = (uint16_t)values[j];
+            memcpy(output + j * 2, &v, sizeof(v));
+        }
+        return count * 2;
+    }
+    if (bit_width == 32) {
+        memcpy(output, values, count * sizeof(*values));
+        return count * sizeof(*values);
+    }
+#endif
+
     /* Fast register-only packing while at least 2 groups remain (guaranteed
      * slop so 8/16/24-byte stores stay strictly within output bounds). */
 #if CARQUET_LITTLE_ENDIAN
-    if (bit_width >= 4 && bit_width <= 8 && i + 16 <= count) {
+    if (bit_width >= 4 && bit_width < 8 && i + 16 <= count) {
         const uint64_t mask = (1ULL << bit_width) - 1ULL;
         for (; i + 16 <= count; i += 8) {
             const uint32_t* v = values + i;

@@ -349,6 +349,36 @@ static int test_delta_int64_timestamps(void) {
     return 0;
 }
 
+static int test_delta_block_boundaries(void) {
+    const char* name = "delta_block_boundaries";
+    int64_t values[260], decoded[260];
+    uint8_t data[4096];
+    for (int i = 0; i < 260; i++) {
+        values[i] = i % 3 == 0 ? INT64_MAX : i % 3 == 1 ? INT64_MIN : i;
+    }
+    for (int n = 0; n < 260; n++) {
+        size_t written, consumed;
+        if (carquet_delta_encode_int64(values, n, data, sizeof(data), &written) != CARQUET_OK ||
+            carquet_delta_decode_int64(data, written, decoded, n, &consumed) != CARQUET_OK ||
+            consumed != written || memcmp(values, decoded, (size_t)n * sizeof(*values))) {
+            TEST_FAIL(name, "wrong final block or byte count");
+        }
+        if (n > 1) {
+            decoded[n - 1] = 42;
+            if (carquet_delta_decode_int64(data, written, decoded, n - 1, &consumed) != CARQUET_OK ||
+                consumed > written || decoded[n - 1] != 42 ||
+                memcmp(values, decoded, (size_t)(n - 1) * sizeof(*values))) {
+                TEST_FAIL(name, "prefix decode crossed its output boundary");
+            }
+        }
+        if (carquet_delta_decode_int64(data, written - 1, decoded, n, NULL) == CARQUET_OK) {
+            TEST_FAIL(name, "accepted a truncated block");
+        }
+    }
+    TEST_PASS(name);
+    return 0;
+}
+
 static int test_delta_single_value(void) {
     int32_t input[] = {42};
 
@@ -1430,6 +1460,7 @@ int main(void) {
     failures += test_delta_int64_sequential();
     failures += test_delta_int64_timestamps();
     failures += test_delta_single_value();
+    failures += test_delta_block_boundaries();
 
     printf("\n--- Dictionary Encoding Tests ---\n");
     failures += test_dictionary_int32_unique();

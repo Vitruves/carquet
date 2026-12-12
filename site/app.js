@@ -10,6 +10,10 @@
     { id: "fastparquet", name: "fastparquet", color: "var(--s-fastparquet)" },
     { id: "polars", name: "polars", color: "var(--s-polars)" },
     { id: "duckdb", name: "DuckDB", color: "var(--s-duckdb)" },
+    { id: "arrow_rust", name: "Arrow Rust", color: "var(--s-arrow-rust)" },
+    { id: "parquet_go", name: "parquet-go", color: "var(--s-parquet-go)" },
+    { id: "parquet_java", name: "Parquet Java", color: "var(--s-parquet-java)" },
+    { id: "parquet_net", name: "Parquet.Net", color: "var(--s-parquet-net)" },
   ];
   const CODECS = ["none", "snappy", "zstd", "lz4"];
   const $ = (s, el = document) => el.querySelector(s);
@@ -133,11 +137,27 @@
     return { top, ticks };
   }
 
+  function logScale(vals) {
+    const minV = Math.max(Math.min(...vals), 0.01);
+    const maxV = Math.max(...vals);
+    const loExp = Math.floor(Math.log10(minV));
+    const hiExp = Math.max(loExp + 1, Math.ceil(Math.log10(maxV * 2.4)));
+    const span = hiExp - loExp;
+    const ticks = [];
+    for (let e = loExp; e <= hiExp; e++) {
+      ticks.push(+Math.pow(10, e).toPrecision(6));
+      if (span <= 2 && e < hiExp) ticks.push(+(3 * Math.pow(10, e)).toPrecision(6));
+    }
+    const pct = (v) => ((Math.log10(Math.max(v, Math.pow(10, loExp))) - loExp) / span) * 100;
+    return { ticks, pct };
+  }
+
   function init(datasets, avail) {
-    const state = { plat: avail[0], op: "read_ms", rows: 0 };
+    const state = { plat: avail[0], op: "read_ms", rows: 0, scale: "log" };
     const platSeg = $("#plat-seg");
     const opSeg = $("#op-seg");
     const sizeSeg = $("#size-seg");
+    const scaleSeg = $("#scale-seg");
 
     if (platSeg) {
       platSeg.querySelectorAll("button").forEach((b) => {
@@ -172,6 +192,9 @@
       if (platSeg) {
         platSeg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.plat === state.plat)));
       }
+      if (scaleSeg) {
+        scaleSeg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.scale === state.scale)));
+      }
     }
 
     function renderMeta() {
@@ -202,10 +225,12 @@
       $("#bench-sub").textContent =
         `Same data, same machine: ${hw}. INT64 + DOUBLE + INT32 columns, lower is better. Pick a platform, an operation and a size.`;
       const it = data.config.bench_iterations;
+      const hasNative = ["arrow_rust", "parquet_go", "parquet_java", "parquet_net"].some((id) => libs.some((l) => l.id === id));
+      const extraFlags = hasNative ? " --arrow-rust --parquet-go --parquet-java --parquet-net" : "";
       $("#method").textContent =
         `Trimmed median of ${it.large}–${it.small} runs after ${data.config.warmup_iterations} warm-ups, page cache purged between write and read, ` +
         `measured ${data.timestamp}. Uncompressed reads use carquet's mmap zero-copy path. ` +
-        `Reproduce with python3 benchmark/run_benchmark.py --skip-xlarge --fastparquet --polars --duckdb.`;
+        `Reproduce with python3 benchmark/run_benchmark.py --skip-xlarge --fastparquet --polars --duckdb${extraFlags}.`;
     }
 
     function render() {
@@ -225,11 +250,21 @@
       }
 
       const all = CODECS.flatMap((c) => libs.map((l) => get(l.id, rows, c)).filter(Boolean));
-      const { top, ticks } = niceTicks(Math.max(...all.map((r) => r[op])));
+      const vals = all.map((r) => r[op]);
+      const isLog = state.scale === "log";
+      let ticks, pct;
+      if (isLog) {
+        ({ ticks, pct } = logScale(vals));
+      } else {
+        const { top, ticks: linTicks } = niceTicks(Math.max(...vals));
+        ticks = linTicks;
+        pct = (v) => (v / top) * 100;
+      }
       const opName = op === "read_ms" ? "read" : "write";
+      const denseCls = libs.length > 6 ? " dense" : "";
 
       const grid = ticks.map((t) =>
-        `<div class="gl" style="bottom:${(t / top) * 100}%"><span>${+t.toPrecision(4)}</span></div>`).join("");
+        `<div class="gl" style="bottom:${pct(t)}%"><span>${+t.toPrecision(4)}</span></div>`).join("");
       const groups = CODECS.map((c) => {
         const me = get("carquet", rows, c);
         const bars = libs.map((l) => {
@@ -239,7 +274,7 @@
           const t = `<b>${l.name}</b> · ${c} · ${fmtRows(rows)} rows<br>${opName} ${fmtMs(r[op])}` +
             `<span class="m">${vsMe}<br>file ${fmtMB(r.file_bytes)}</span>`;
           return `<div class="col${l.id === "carquet" ? " me" : ""}" data-tip="${t.replace(/"/g, "&quot;")}">
-            <div class="vbar" style="height:${Math.max(0.4, (r[op] / top) * 100)}%;background:${l.color}"><span>${fmtV(r[op])}</span></div>
+            <div class="vbar" style="height:${Math.max(0.6, pct(r[op]))}%;background:${l.color}"><span>${fmtV(r[op])}</span></div>
           </div>`;
         }).join("");
         return `<div class="grp">${bars}</div>`;
@@ -248,9 +283,9 @@
         `<div class="xl"><b>${c === "none" ? "uncompressed" : c}</b>${badge(c)}</div>`).join("");
 
       $("#chart").innerHTML =
-        `<div class="axis-t">${opName} time, ms · ${fmtRows(rows)} rows · lower is better</div>
-         <div class="plot">${grid}<div class="grps">${groups}</div></div>
-         <div class="xls">${xl}</div>`;
+        `<div class="axis-t">${opName} time, ms${isLog ? " · log scale" : ""} · ${fmtRows(rows)} rows · lower is better</div>
+         <div class="plot">${grid}<div class="grps${denseCls}">${groups}</div></div>
+         <div class="xls${denseCls}">${xl}</div>`;
 
       const head = `<tr><th>codec</th>${libs.map((l) => `<th>${l.name}</th>`).join("")}</tr>`;
       const body = CODECS.map((c) => `<tr><td>${c}</td>${libs.map((l) => {
@@ -271,6 +306,12 @@
       platSeg.addEventListener("click", (e) => {
         const b = e.target.closest("button");
         if (b && datasets[b.dataset.plat]) { state.plat = b.dataset.plat; renderMeta(); render(); }
+      });
+    }
+    if (scaleSeg) {
+      scaleSeg.addEventListener("click", (e) => {
+        const b = e.target.closest("button");
+        if (b && b.dataset.scale) { state.scale = b.dataset.scale; syncButtons(); render(); }
       });
     }
 

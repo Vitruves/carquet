@@ -196,9 +196,15 @@ Per-column overrides must be set after writer creation and before writing data.
 
 ### Encoding defaults
 
-By default columns use `PLAIN`, with automatic `BYTE_STREAM_SPLIT` for `FLOAT`/`DOUBLE` columns when a compression codec is set. This favors carquet's fast (near zero-copy) read path; it does not dictionary-encode by default.
+Uncompressed columns default to `PLAIN`, which allows zero-copy reads of required fixed-width values. With compression enabled, Carquet uses `BYTE_STREAM_SPLIT` for `FLOAT` and `DOUBLE` and samples each `INT32` and `INT64` column chunk independently. Other types default to `PLAIN`.
 
-Opt into another encoding per column with `carquet_writer_set_column_encoding()`: `RLE_DICTIONARY` (emits a `PLAIN` dictionary page plus `RLE_DICTIONARY` data pages, with automatic fallback to `PLAIN` when the dictionary would exceed `dictionary_page_size` or the data is effectively all-unique; eligible for `INT32`/`INT64`/`FLOAT`/`DOUBLE`/`BYTE_ARRAY`/`FIXED_LEN_BYTE_ARRAY`), `BYTE_STREAM_SPLIT` (FLOAT/DOUBLE/INT32/INT64/FLBA), `DELTA_BINARY_PACKED` (INT32/INT64), `DELTA_LENGTH_BYTE_ARRAY` / `DELTA_BYTE_ARRAY` (BYTE_ARRAY), or `RLE` for `BOOLEAN` (run-length/bit-packed hybrid; efficient for long boolean runs). Dictionary encoding produces smaller files but is slower to read, so it is a deliberate choice rather than the default.
+For compressed integers, Carquet tries a dictionary when repeated values make it worthwhile. If many different integers share constant bytes, `BYTE_STREAM_SPLIT` can cost less than storing a dictionary and its indices. It groups bytes by position so the codec can compress the constant runs. When neither encoding is worthwhile, the chunk uses `PLAIN`.
+
+Use `carquet_writer_set_column_encoding()` to override the automatic choice. For example, force `PLAIN` if a downstream reader lacks integer `BYTE_STREAM_SPLIT` support. To reduce uncompressed file size for a low-cardinality column, request `RLE_DICTIONARY`. This trades zero-copy access for fewer bytes to write. A dictionary that exceeds `dictionary_page_size` or contains only unique values falls back to `PLAIN`.
+
+For integers with small or nearly constant differences between adjacent values, try `CARQUET_ENCODING_DELTA_BINARY_PACKED`. It can reduce bytes written even without compression. Reads must reconstruct the values. Compare both paths using `build/benchmark_carquet small none` and `build/benchmark_carquet small none --delta`. The latter selects delta encoding for both integer columns and labels the results `carquet_delta`.
+
+Other supported choices include `BYTE_STREAM_SPLIT` for floating-point, integer and fixed-length binary columns, `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY` for byte arrays, and `RLE` for booleans.
 
 ## Column Statistics
 

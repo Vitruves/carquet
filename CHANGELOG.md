@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.9.2
+
+**In short:** major ARM64 / Apple Silicon and cross-platform performance release: ARMv8 4-way `PMULL` + ARMv8.2 `EOR3` hardware CRC32, macOS `F_RDADVISE` async NVMe read-ahead + streaming `MADV_DONTNEED`, P-core `QOS_CLASS_USER_INTERACTIVE` worker threads, rewritten NEON SIMD / bitpack / RLE / dictionary / delta kernels, branchless Snappy decompression (with runtime AVX2/BMI2 on x86-64), per-chunk `BYTE_STREAM_SPLIT` probing for compressed integers, and in-place APFS overwrite + lower small-file writer overhead. On an Apple M3 (10M rows x 3 columns), Carquet writes compressed files in **27.7–28.7 ms** (**1.30–1.59x** faster than polars 2.1.0, **5.16–5.64x** vs Arrow Rust 60.2, **8.37–11.7x** vs Arrow C++ 26.0.1) and reads them in **6.77–7.13 ms** (**2.49–3.65x** vs Arrow C++, **3.92–5.26x** vs polars), wins **12/12** read and **9/9** compressed write configs across `small`/`medium`/`large` (including **1.66–2.50x** faster small compressed writes than polars), cuts cold 1 GB LZ4 `mmap` SSD read time **2.14x** (`610.8 -> 285.3 ms`, `3.17 GB/s`), and pushes ARM64 CRC32 to **30.8 GB/s** (**1.47x** faster than Apple `libz`). Benchmarks now also cover Apache Arrow Rust, `parquet-go`, Apache Parquet Java and `Parquet.Net`. ABI: unchanged. Default output bytes: compressed `INT32`/`INT64` chunks may now select `BYTE_STREAM_SPLIT` when constant high byte planes beat a wide dictionary (override with `carquet_writer_set_column_encoding()`).
+
+### Performance
+
+- **ARMv8 4-way `PMULL` + ARMv8.2 `EOR3` IEEE CRC32** (`src/util/crc32.c`):
+  - Enabled runtime-dispatched hardware CRC32 on both **macOS ARM64** (`sysctlbyname`: `FEAT_CRC32` / `FEAT_PMULL` / `FEAT_SHA3`) and **Linux ARM64** (`getauxval(AT_HWCAP)`), folding 64 bytes/iteration via `vmull_p64` + `vmull_high_p64` + `veor3q_u64` (with clean fallback to `PMULL` without `EOR3`, plain `__crc32d`, and `zlib`) and reducing the final 128-bit state in two `__crc32d` instructions.
+  - On Apple M3 (1 MB page, single core, bit-exact): **30.77 GB/s** vs Apple `libz` **20.92 GB/s** (**1.47x** faster, and ~4–5x faster than single-stream `__crc32d` on Linux ARM64).
+
+- **macOS `F_RDADVISE` NVMe read-ahead & streaming `MADV_DONTNEED`** (`src/reader/batch_reader.c`):
+  - On macOS (`__APPLE__`), mapped files `>= 4 MiB` issue async `fcntl(fd, F_RDADVISE, &ra)` cluster read-ahead for the current row group (once) and the upcoming row group (`rg_order_next + 1`) while worker threads decode, alongside `MADV_WILLNEED` for fast minor-fault PTE mapping on warm reads.
+  - On POSIX mappings `>= 512 MiB`, retiring a consumed pipeline slot releases its interior pages via `madvise(..., MADV_DONTNEED)` to prevent page-cache thrashing on multi-GB files while keeping small and medium files hot in cache.
+  - On Apple M3 (cold 1 GB LZ4 `mmap` Parquet read, 32M rows, page cache purged): **610.8 -> 285.3 ms** (**1.48 -> 3.17 GB/s**, **2.14x** faster).
+
+- **Apple Silicon P-core QoS & NEON / bitpack / RLE / dictionary / delta kernels** (`src/reader/worker_pool.c`, `src/writer/parallel_copy.c`, `src/simd/arm/neon_ops.c`, `src/simd/dispatch.c`, `src/core/bitpack.c`, `src/encoding/rle.c`, `src/encoding/dictionary.c`, `src/encoding/delta.c`):
+  - Worker pool threads on macOS are created with `pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0)` to keep parallel decode tasks on P-cores instead of stalling barriers on E-core stragglers; parallel batch copy adapts to P-core count.
+  - Expanded and tightened NEON SIMD kernels (`BYTE_STREAM_SPLIT` float/double encode & decode, wide bit-unpacking, `minmax`, `prefix_sum`, `gather_bits`/`expand_bits`, `levels_to_bits`, `copy_minmax`) plus faster bit-packing, RLE, dictionary, and `DELTA_BINARY_PACKED` paths.
+
+- **Branchless Snappy decompression + runtime AVX2/BMI2** (`src/compression/snappy.c`, `docs/reading.md`):
+  - Replaced branch-heavy Snappy tag decoding with a branchless table-driven decoder and a runtime-dispatched AVX2/BMI2 path on x86-64.
+
+- **Automatic integer `BYTE_STREAM_SPLIT` probing & small-file APFS writer overhead** (`src/writer/column_writer.c`, `src/writer/file_writer.c`, `src/writer/row_group_writer.c`, `src/writer/page_writer.c`, `include/carquet/carquet.h`):
+  - `probe_integer_encoding()` now evaluates `RLE_DICTIONARY`, `BYTE_STREAM_SPLIT`, and `PLAIN` per compressed `INT32`/`INT64` chunk, picking `BYTE_STREAM_SPLIT` on short or high-cardinality chunks with constant high byte planes where a dictionary would be more expensive.
+  - Overwrites existing files in place on macOS/BSD (`prepare_existing_file()`) and skips unnecessary page-task scratch overhead on single-page columns, cutting small compressed writes on Apple M3 from `0.90–1.12 ms` down to **0.38–0.62 ms** (**1.66–2.50x** faster than polars).
+
+### Bug Fixes & Portability
+
+- **GCC 11 VPCLMUL target flags** (`src/util/crc32.c`): fixed `target` attribute flags for AVX-512 VPCLMUL compilation on GCC 11 (Rocky Linux 9).
+- **Zero-width dictionary page rejection** ([#59](https://github.com/Vitruves/carquet/pull/59) by @aebrahim): reject dictionary pages for zero-width physical types in the reader.
+- **`BYTE_ARRAY` page buffer reuse and timely release** ([#52](https://github.com/Vitruves/carquet/pull/52) by @xmaton): keep `BYTE_ARRAY` pages in reused buffers and release them as they are read, lowering peak reader memory.
+
+### Benchmarks & Website
+
+- Added native standalone benchmark harnesses for **Apache Arrow Rust** (`benchmark/arrow_rust`, `parquet 60.2.0`), **`parquet-go`** (`benchmark/parquet_go`, `0.33.1`), **Apache Parquet Java** (`benchmark/parquet_java`, `1.17.1`), and **`Parquet.Net`** (`benchmark/parquet_net`, `6.1.0`), plus `arro3` (`benchmark/benchmark_arro3.py`), all integrated into `benchmark/run_benchmark.py`.
+- Updated `site/` and all 7 `README*.md` files with 10-engine Apple M3 results, log-scale README charts (`benchmark/plot_readme_chart.py`), a **`Linux x86 / macOS ARM`** platform switch (defaulting to Linux x86), and a **`Log / Linear`** scale toggle on the interactive chart.
+
 ## v0.9.1
 
 **In short:** full AVX-512, AVX-512VBMI and 512-bit VPCLMULQDQ runtime-dispatched optimizations on x86-64, parallel row-group pipelining for uncompressed reads without `mmap`, LRU eviction and lock hardening in the large-block memory pool, faster dictionary / Snappy / Delta / RLE paths, and 20 bug fixes covering concurrency (ThreadSanitizer), memory safety on malformed input, reader/writer edge cases, and OOM/TLS error paths. On an AMD EPYC 8124P (Zen 4c, 16 cores / 32 threads), `BYTE_STREAM_SPLIT` double encode jumps 5.6x (2.19 -> 0.39 ns/val), IEEE CRC32 jumps 3.7x (11.8 -> 42.9 GB/s), `MinMax` on `int64`/`float`/`double` jumps 2.3–2.4x, `PrefixSum i32` jumps 1.6x, standalone integer dictionary encoding jumps 5.3–6.7x, and uncompressed non-mmap reads (`use_mmap = false`, the C default) jump 3.5–3.6x (`large/none` 28.89 -> 8.16 ms, `medium/none` 4.05 -> 1.11 ms), putting carquet ahead of Arrow C++ 26.0.1 on all 12/12 non-mmap configurations (1.79x to 9.60x faster) and improving small compressed cross-reads (`small/snappy` 1.00 -> 0.41–0.50 ms, `small/lz4` 1.06 -> 0.79–0.90 ms) as well as nullable dictionary reads (`large_nullable/lz4` no-mmap 29.30 -> 25.11 ms). ABI: unchanged. Default output bytes: unchanged.

@@ -48,10 +48,8 @@ typedef struct {
     int32_t mini_blocks_per_block;
     int32_t mini_block_size;   /* block_size / mini_blocks_per_block */
     int32_t total_values;
-    int32_t values_decoded;
 
     int64_t first_value;
-    int64_t last_value;
 
     /* Current block state. bit_widths, mini_block_values and unpacked point at
      * the inline buffers below for the common 128/4 layout, or at heap
@@ -59,11 +57,9 @@ typedef struct {
     int64_t min_delta;
     uint8_t* bit_widths;
     int32_t current_mini_block;
-    int32_t values_in_mini_block;
 
     int64_t* mini_block_values;
     uint32_t* unpacked;
-    int32_t mini_block_pos;
 
     bool heap_allocated;
     uint8_t  bit_widths_inline[DELTA_MINI_BLOCKS];
@@ -237,9 +233,7 @@ static carquet_status_t delta_decoder_init(delta_decoder_t* dec,
     dec->first_value = zigzag_decode64(val);
     dec->pos += bytes;
 
-    dec->last_value = dec->first_value;
     dec->current_mini_block = dec->mini_blocks_per_block; /* Force block read */
-    dec->mini_block_pos = DELTA_MINI_BLOCK_SIZE; /* Force mini-block read */
 
     return CARQUET_OK;
 }
@@ -331,8 +325,6 @@ static carquet_status_t delta_decoder_read_mini_block(delta_decoder_t* dec) {
     }
 
     dec->current_mini_block++;
-    dec->mini_block_pos = 0;
-    dec->values_in_mini_block = mini_block_size;
 
     return CARQUET_OK;
 }
@@ -372,19 +364,20 @@ carquet_status_t carquet_delta_decode_int32(
 
     /* First value is special (not a delta) */
     values[0] = (int32_t)dec.first_value;
-    dec.values_decoded = 1;
 
-    /* Decode remaining values as raw deltas directly into output buffer */
-    for (int32_t i = 1; i < num_values; i++) {
-        if (dec.mini_block_pos >= dec.values_in_mini_block) {
-            status = delta_decoder_read_mini_block(&dec);
-            if (status != CARQUET_OK) {
-                delta_decoder_destroy(&dec);
-                return status;
-            }
+    /* The final mini-block may be padded, or the caller may want a prefix. */
+    for (int32_t i = 1; i < num_values; ) {
+        status = delta_decoder_read_mini_block(&dec);
+        if (status != CARQUET_OK) {
+            delta_decoder_destroy(&dec);
+            return status;
         }
-        values[i] = (int32_t)dec.mini_block_values[dec.mini_block_pos++];
-        dec.values_decoded++;
+        int32_t count = num_values - i;
+        if (count > dec.mini_block_size) count = dec.mini_block_size;
+        for (int32_t j = 0; j < count; j++) {
+            values[i + j] = (int32_t)dec.mini_block_values[j];
+        }
+        i += count;
     }
 
     /* Convert deltas to absolute values using SIMD-dispatched prefix sum */
@@ -428,19 +421,18 @@ carquet_status_t carquet_delta_decode_int64(
 
     /* First value is special (not a delta) */
     values[0] = dec.first_value;
-    dec.values_decoded = 1;
 
-    /* Decode remaining values as raw deltas directly into output buffer */
-    for (int32_t i = 1; i < num_values; i++) {
-        if (dec.mini_block_pos >= dec.values_in_mini_block) {
-            status = delta_decoder_read_mini_block(&dec);
-            if (status != CARQUET_OK) {
-                delta_decoder_destroy(&dec);
-                return status;
-            }
+    /* The final mini-block may be padded, or the caller may want a prefix. */
+    for (int32_t i = 1; i < num_values; ) {
+        status = delta_decoder_read_mini_block(&dec);
+        if (status != CARQUET_OK) {
+            delta_decoder_destroy(&dec);
+            return status;
         }
-        values[i] = dec.mini_block_values[dec.mini_block_pos++];
-        dec.values_decoded++;
+        int32_t count = num_values - i;
+        if (count > dec.mini_block_size) count = dec.mini_block_size;
+        memcpy(values + i, dec.mini_block_values, (size_t)count * sizeof(*values));
+        i += count;
     }
 
     /* Convert deltas to absolute values using SIMD-dispatched prefix sum */
@@ -464,16 +456,8 @@ typedef struct {
     size_t capacity;
     size_t pos;
 
-    int32_t block_size;
-    int32_t mini_blocks_per_block;
-    int32_t values_written;
-
-    int64_t first_value;
-    int64_t last_value;
-
     /* Current block buffer */
     int64_t deltas[DELTA_BLOCK_SIZE];
-    int32_t delta_count;
 } delta_encoder_t;
 
 static size_t write_uleb128(uint8_t* data, uint64_t value) {
@@ -500,22 +484,21 @@ static int bit_width_required(uint64_t value) {
     return carquet_bit_width64(value);
 }
 
-static carquet_status_t delta_encoder_init(delta_encoder_t* enc,
-                                            uint8_t* data, size_t capacity) {
-    memset(enc, 0, sizeof(*enc));
+static void delta_encoder_init(delta_encoder_t* enc, uint8_t* data,
+                               size_t capacity, int32_t count, int64_t first) {
     enc->data = data;
     enc->capacity = capacity;
-    enc->block_size = DELTA_BLOCK_SIZE;
-    enc->mini_blocks_per_block = DELTA_MINI_BLOCKS;
-    return CARQUET_OK;
+    /* Even an empty page needs all four varints, including a first value. */
+    enc->pos = write_uleb128(data, DELTA_BLOCK_SIZE);
+    enc->pos += write_uleb128(data + enc->pos, DELTA_MINI_BLOCKS);
+    enc->pos += write_uleb128(data + enc->pos, (uint64_t)count);
+    enc->pos += write_uleb128(data + enc->pos, zigzag_encode64(first));
 }
 
-static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc) {
-    if (enc->delta_count == 0) return CARQUET_OK;
-
+static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc, int32_t count) {
     /* Find min delta */
     int64_t min_delta = enc->deltas[0];
-    for (int32_t i = 1; i < enc->delta_count; i++) {
+    for (int32_t i = 1; i < count; i++) {
         if (enc->deltas[i] < min_delta) {
             min_delta = enc->deltas[i];
         }
@@ -524,24 +507,23 @@ static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc) {
     /* Calculate bit widths and adjusted deltas in a single pass per mini-block.
      * Bitwise OR of non-negative adjusted deltas has the exact same highest set
      * bit as their maximum, eliminating branches in the inner loop. */
-    const int mini_block_size = enc->block_size / enc->mini_blocks_per_block;
+    const int mini_block_size = DELTA_MINI_BLOCK_SIZE;
     uint8_t bit_widths[DELTA_MINI_BLOCKS];
     uint64_t adjusted_buf[DELTA_BLOCK_SIZE];
     size_t packed_bytes_needed = 0;
 
-    for (int mb = 0; mb < enc->mini_blocks_per_block; mb++) {
+    /* Pad only the last block. Its adjusted padding is zero, so every
+     * mini-block can use the same fixed-size reduction. */
+    for (int32_t i = count; i < DELTA_BLOCK_SIZE; i++) {
+        enc->deltas[i] = min_delta;
+    }
+    for (int mb = 0; mb < DELTA_MINI_BLOCKS; mb++) {
         uint64_t or_val = 0;
         int start = mb * mini_block_size;
-        int end = start + mini_block_size;
-        if (end > enc->delta_count) end = enc->delta_count;
-
-        for (int i = start; i < end; i++) {
+        for (int i = start; i < start + mini_block_size; i++) {
             uint64_t adjusted = (uint64_t)enc->deltas[i] - (uint64_t)min_delta;
             adjusted_buf[i] = adjusted;
             or_val |= adjusted;
-        }
-        for (int i = end; i < start + mini_block_size; i++) {
-            adjusted_buf[i] = 0;
         }
 
         bit_widths[mb] = (uint8_t)bit_width_required(or_val);
@@ -551,8 +533,8 @@ static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc) {
     }
 
     /* Check capacity: min_delta varint (max 10) + bit_widths + packed data */
-    size_t bytes_needed = 10 + (size_t)enc->mini_blocks_per_block + packed_bytes_needed;
-    if (enc->pos + bytes_needed > enc->capacity) {
+    size_t bytes_needed = 10 + (size_t)DELTA_MINI_BLOCKS + packed_bytes_needed;
+    if (bytes_needed > enc->capacity - enc->pos) {
         return CARQUET_ERROR_ENCODE;
     }
 
@@ -560,11 +542,11 @@ static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc) {
     enc->pos += write_uleb128(enc->data + enc->pos, zigzag_encode64(min_delta));
 
     /* Write bit widths */
-    memcpy(enc->data + enc->pos, bit_widths, enc->mini_blocks_per_block);
-    enc->pos += enc->mini_blocks_per_block;
+    memcpy(enc->data + enc->pos, bit_widths, DELTA_MINI_BLOCKS);
+    enc->pos += DELTA_MINI_BLOCKS;
 
     /* Write packed deltas for each mini-block */
-    for (int mb = 0; mb < enc->mini_blocks_per_block; mb++) {
+    for (int mb = 0; mb < DELTA_MINI_BLOCKS; mb++) {
         int start = mb * mini_block_size;
         if (bit_widths[mb] == 0) continue;
 
@@ -583,7 +565,6 @@ static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc) {
         }
     }
 
-    enc->delta_count = 0;
     return CARQUET_OK;
 }
 
@@ -599,54 +580,21 @@ carquet_status_t carquet_delta_encode_int32(
     }
 
     delta_encoder_t enc;
-    delta_encoder_init(&enc, data, data_capacity);
+    /* Four header varints of at most ten bytes each. */
+    if (data_capacity < 40) return CARQUET_ERROR_ENCODE;
+    delta_encoder_init(&enc, data, data_capacity, num_values, num_values ? values[0] : 0);
 
-    /* Check capacity for header (max 40 bytes for 4 varints) */
-    if (data_capacity < 40) {
-        return CARQUET_ERROR_ENCODE;
-    }
-
-    /* A DELTA_BINARY_PACKED page must always carry the 4-varint header
-     * (block size, miniblocks, total count, first value) even when it holds
-     * zero values; otherwise the decoder hits EOF parsing the header. For an
-     * empty page emit the header with count=0 and first value=0. */
-    if (num_values == 0) {
-        enc.pos += write_uleb128(data + enc.pos, DELTA_BLOCK_SIZE);
-        enc.pos += write_uleb128(data + enc.pos, DELTA_MINI_BLOCKS);
-        enc.pos += write_uleb128(data + enc.pos, 0);
-        enc.pos += write_uleb128(data + enc.pos, zigzag_encode64(0));
-        *bytes_written = enc.pos;
-        return CARQUET_OK;
-    }
-
-    /* Write header */
-    enc.pos += write_uleb128(data + enc.pos, DELTA_BLOCK_SIZE);
-    enc.pos += write_uleb128(data + enc.pos, DELTA_MINI_BLOCKS);
-    enc.pos += write_uleb128(data + enc.pos, (uint64_t)num_values);
-    enc.pos += write_uleb128(data + enc.pos, zigzag_encode64(values[0]));
-
-    enc.first_value = values[0];
-    enc.last_value = values[0];
-    enc.values_written = 1;
-
-    /* Encode remaining values */
-    for (int32_t i = 1; i < num_values; i++) {
-        /* INT32 deltas wrap modulo 2^32 (as parquet-mr and Arrow compute
-         * them), which keeps every mini-block within 32 bits; readers reject
-         * wider widths for an INT32 column. */
-        int64_t delta = (int64_t)(int32_t)((uint32_t)values[i] - (uint32_t)enc.last_value);
-        enc.deltas[enc.delta_count++] = delta;
-        enc.last_value = values[i];
-
-        if (enc.delta_count == enc.block_size) {
-            carquet_status_t status = delta_encoder_flush_block(&enc);
-            if (status != CARQUET_OK) return status;
+    /* Subtract at the physical width with unsigned wraparound. */
+    for (int32_t i = 1; i < num_values; ) {
+        int32_t count = num_values - i;
+        if (count > DELTA_BLOCK_SIZE) count = DELTA_BLOCK_SIZE;
+        for (int32_t j = 0; j < count; j++) {
+            enc.deltas[j] = (int32_t)((uint32_t)values[i + j] - (uint32_t)values[i + j - 1]);
         }
+        carquet_status_t status = delta_encoder_flush_block(&enc, count);
+        if (status != CARQUET_OK) return status;
+        i += count;
     }
-
-    /* Flush remaining */
-    carquet_status_t status = delta_encoder_flush_block(&enc);
-    if (status != CARQUET_OK) return status;
 
     *bytes_written = enc.pos;
     return CARQUET_OK;
@@ -664,52 +612,21 @@ carquet_status_t carquet_delta_encode_int64(
     }
 
     delta_encoder_t enc;
-    delta_encoder_init(&enc, data, data_capacity);
+    /* Four header varints of at most ten bytes each. */
+    if (data_capacity < 40) return CARQUET_ERROR_ENCODE;
+    delta_encoder_init(&enc, data, data_capacity, num_values, num_values ? values[0] : 0);
 
-    /* Check capacity for header (max 40 bytes for 4 varints) */
-    if (data_capacity < 40) {
-        return CARQUET_ERROR_ENCODE;
-    }
-
-    /* A DELTA_BINARY_PACKED page must always carry the 4-varint header
-     * (block size, miniblocks, total count, first value) even when it holds
-     * zero values; otherwise the decoder hits EOF parsing the header. For an
-     * empty page emit the header with count=0 and first value=0. */
-    if (num_values == 0) {
-        enc.pos += write_uleb128(data + enc.pos, DELTA_BLOCK_SIZE);
-        enc.pos += write_uleb128(data + enc.pos, DELTA_MINI_BLOCKS);
-        enc.pos += write_uleb128(data + enc.pos, 0);
-        enc.pos += write_uleb128(data + enc.pos, zigzag_encode64(0));
-        *bytes_written = enc.pos;
-        return CARQUET_OK;
-    }
-
-    /* Write header */
-    enc.pos += write_uleb128(data + enc.pos, DELTA_BLOCK_SIZE);
-    enc.pos += write_uleb128(data + enc.pos, DELTA_MINI_BLOCKS);
-    enc.pos += write_uleb128(data + enc.pos, (uint64_t)num_values);
-    enc.pos += write_uleb128(data + enc.pos, zigzag_encode64(values[0]));
-
-    enc.first_value = values[0];
-    enc.last_value = values[0];
-    enc.values_written = 1;
-
-    /* Encode remaining values */
-    for (int32_t i = 1; i < num_values; i++) {
-        /* Use unsigned subtraction to avoid overflow UB, then reinterpret as signed */
-        int64_t delta = (int64_t)((uint64_t)values[i] - (uint64_t)enc.last_value);
-        enc.deltas[enc.delta_count++] = delta;
-        enc.last_value = values[i];
-
-        if (enc.delta_count == enc.block_size) {
-            carquet_status_t status = delta_encoder_flush_block(&enc);
-            if (status != CARQUET_OK) return status;
+    /* Subtract at the physical width with unsigned wraparound. */
+    for (int32_t i = 1; i < num_values; ) {
+        int32_t count = num_values - i;
+        if (count > DELTA_BLOCK_SIZE) count = DELTA_BLOCK_SIZE;
+        for (int32_t j = 0; j < count; j++) {
+            enc.deltas[j] = (int64_t)((uint64_t)values[i + j] - (uint64_t)values[i + j - 1]);
         }
+        carquet_status_t status = delta_encoder_flush_block(&enc, count);
+        if (status != CARQUET_OK) return status;
+        i += count;
     }
-
-    /* Flush remaining */
-    carquet_status_t status = delta_encoder_flush_block(&enc);
-    if (status != CARQUET_OK) return status;
 
     *bytes_written = enc.pos;
     return CARQUET_OK;

@@ -4,9 +4,9 @@
   "system": {
     "cpu": "Apple M3",
     "ram_gb": 16,
-    "os": "macOS-26.5-arm64-arm-64bit-Mach-O",
+    "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
     "arch": "arm64",
-    "python": "3.13.5"
+    "python": "3.13.18"
   },
   "config": {
     "warmup_iterations": 3,
@@ -18,10 +18,9 @@
     },
     "statistic": "trimmed_median",
     "cache_purge": true,
-    "cooldown_seconds": 3,
-    "subprocess_timeout_seconds": 900,
-    "read_nommap": "read_nommap_ms: same read protocol with memory mapping off (carquet use_mmap=false, Arrow C++ / PyArrow memory_map=false)",
-    "polars_crossread": "each library reads the file carquet's benchmark writes and the file polars writes (polars picks dictionary encoding for id and category itself); carquet = benchmark_carquet read, same protocol"
+    "cooldown_seconds": 2,
+    "subprocess_timeout_seconds": 300,
+    "read_nommap": "read_nommap_ms: same read protocol with memory mapping off (carquet use_mmap=false, Arrow C++ / PyArrow memory_map=false)"
   },
   "results": [
     {
@@ -29,48 +28,48 @@
       "dataset": "large",
       "compression": "lz4",
       "rows": 10000000,
-      "write_ms": 242.17,
-      "read_ms": 17.14,
+      "write_ms": 242.35,
+      "read_ms": 17.18,
       "file_bytes": 129405099,
-      "read_nommap_ms": 18.45
+      "read_nommap_ms": 18.0
     },
     {
       "library": "arrow_cpp",
       "dataset": "large",
       "compression": "none",
       "rows": 10000000,
-      "write_ms": 108.04,
-      "read_ms": 14.54,
+      "write_ms": 113.91,
+      "read_ms": 13.87,
       "file_bytes": 200095003,
-      "read_nommap_ms": 16.28
+      "read_nommap_ms": 15.72
     },
     {
       "library": "arrow_cpp",
       "dataset": "large",
       "compression": "snappy",
       "rows": 10000000,
-      "write_ms": 219.92,
-      "read_ms": 21.93,
+      "write_ms": 231.84,
+      "read_ms": 22.03,
       "file_bytes": 131524302,
-      "read_nommap_ms": 23.16
+      "read_nommap_ms": 23.15
     },
     {
       "library": "arrow_cpp",
       "dataset": "large",
       "compression": "zstd",
       "rows": 10000000,
-      "write_ms": 331.63,
-      "read_ms": 27.53,
+      "write_ms": 327.61,
+      "read_ms": 26.0,
       "file_bytes": 101606090,
-      "read_nommap_ms": 28.48
+      "read_nommap_ms": 26.66
     },
     {
       "library": "arrow_cpp",
       "dataset": "medium",
       "compression": "lz4",
       "rows": 1000000,
-      "write_ms": 24.11,
-      "read_ms": 1.82,
+      "write_ms": 25.46,
+      "read_ms": 1.71,
       "file_bytes": 12943537,
       "read_nommap_ms": 1.97
     },
@@ -79,168 +78,276 @@
       "dataset": "medium",
       "compression": "none",
       "rows": 1000000,
-      "write_ms": 11.63,
-      "read_ms": 1.55,
+      "write_ms": 11.99,
+      "read_ms": 1.47,
       "file_bytes": 20012832,
-      "read_nommap_ms": 1.7
+      "read_nommap_ms": 1.58
     },
     {
       "library": "arrow_cpp",
       "dataset": "medium",
       "compression": "snappy",
       "rows": 1000000,
-      "write_ms": 23.02,
-      "read_ms": 2.43,
+      "write_ms": 24.44,
+      "read_ms": 2.31,
       "file_bytes": 13156551,
-      "read_nommap_ms": 2.6
+      "read_nommap_ms": 2.58
     },
     {
       "library": "arrow_cpp",
       "dataset": "medium",
       "compression": "zstd",
       "rows": 1000000,
-      "write_ms": 33.27,
-      "read_ms": 3.02,
+      "write_ms": 33.45,
+      "read_ms": 2.55,
       "file_bytes": 10164352,
-      "read_nommap_ms": 3.15
+      "read_nommap_ms": 2.72
     },
     {
       "library": "arrow_cpp",
       "dataset": "small",
       "compression": "lz4",
       "rows": 100000,
-      "write_ms": 2.51,
-      "read_ms": 0.58,
+      "write_ms": 2.77,
+      "read_ms": 0.63,
       "file_bytes": 1294329,
-      "read_nommap_ms": 0.55
+      "read_nommap_ms": 0.62
     },
     {
       "library": "arrow_cpp",
       "dataset": "small",
       "compression": "none",
       "rows": 100000,
-      "write_ms": 1.58,
+      "write_ms": 1.61,
       "read_ms": 0.22,
       "file_bytes": 2001375,
-      "read_nommap_ms": 0.16
-    },
-    {
-      "library": "arrow_cpp",
-      "dataset": "small",
-      "compression": "snappy",
-      "rows": 100000,
-      "write_ms": 2.47,
-      "read_ms": 0.84,
-      "file_bytes": 1315651,
-      "read_nommap_ms": 0.81
-    },
-    {
-      "library": "arrow_cpp",
-      "dataset": "small",
-      "compression": "zstd",
-      "rows": 100000,
-      "write_ms": 3.39,
-      "read_ms": 1.23,
-      "file_bytes": 1016334,
-      "read_nommap_ms": 1.2
-    },
-    {
-      "library": "carquet",
-      "dataset": "large",
-      "compression": "lz4",
-      "rows": 10000000,
-      "write_ms": 28.97,
-      "read_ms": 7.13,
-      "file_bytes": 99587597,
-      "read_nommap_ms": 8.3
-    },
-    {
-      "library": "carquet",
-      "dataset": "large",
-      "compression": "none",
-      "rows": 10000000,
-      "write_ms": 59.97,
-      "read_ms": 0.27,
-      "file_bytes": 200013459,
-      "read_nommap_ms": 8.54
-    },
-    {
-      "library": "carquet",
-      "dataset": "large",
-      "compression": "snappy",
-      "rows": 10000000,
-      "write_ms": 29.23,
-      "read_ms": 6.94,
-      "file_bytes": 99497194,
-      "read_nommap_ms": 8.31
-    },
-    {
-      "library": "carquet",
-      "dataset": "large",
-      "compression": "zstd",
-      "rows": 10000000,
-      "write_ms": 29.71,
-      "read_ms": 7.04,
-      "file_bytes": 95635385,
-      "read_nommap_ms": 9.11
-    },
-    {
-      "library": "carquet",
-      "dataset": "medium",
-      "compression": "lz4",
-      "rows": 1000000,
-      "write_ms": 4.34,
-      "read_ms": 0.87,
-      "file_bytes": 11100213,
-      "read_nommap_ms": 1.19
-    },
-    {
-      "library": "carquet",
-      "dataset": "medium",
-      "compression": "none",
-      "rows": 1000000,
-      "write_ms": 5.57,
-      "read_ms": 0.05,
-      "file_bytes": 20004278,
-      "read_nommap_ms": 1.07
-    },
-    {
-      "library": "carquet",
-      "dataset": "medium",
-      "compression": "snappy",
-      "rows": 1000000,
-      "write_ms": 4.06,
-      "read_ms": 1.14,
-      "file_bytes": 11129666,
-      "read_nommap_ms": 1.21
-    },
-    {
-      "library": "carquet",
-      "dataset": "medium",
-      "compression": "zstd",
-      "rows": 1000000,
-      "write_ms": 4.56,
-      "read_ms": 1.13,
-      "file_bytes": 10208678,
-      "read_nommap_ms": 1.34
-    },
-    {
-      "library": "carquet",
-      "dataset": "small",
-      "compression": "lz4",
-      "rows": 100000,
-      "write_ms": 0.94,
-      "read_ms": 0.16,
-      "file_bytes": 1109998,
       "read_nommap_ms": 0.17
     },
     {
+      "library": "arrow_cpp",
+      "dataset": "small",
+      "compression": "snappy",
+      "rows": 100000,
+      "write_ms": 2.6,
+      "read_ms": 0.9,
+      "file_bytes": 1315651,
+      "read_nommap_ms": 0.87
+    },
+    {
+      "library": "arrow_cpp",
+      "dataset": "small",
+      "compression": "zstd",
+      "rows": 100000,
+      "write_ms": 3.61,
+      "read_ms": 1.05,
+      "file_bytes": 1016334,
+      "read_nommap_ms": 1.02
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "large",
+      "compression": "lz4",
+      "rows": 10000000,
+      "write_ms": 147.94,
+      "read_ms": 27.83,
+      "file_bytes": 99551145
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "large",
+      "compression": "none",
+      "rows": 10000000,
+      "write_ms": 134.46,
+      "read_ms": 21.77,
+      "file_bytes": 110176271
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "large",
+      "compression": "snappy",
+      "rows": 10000000,
+      "write_ms": 147.5,
+      "read_ms": 26.15,
+      "file_bytes": 99498532
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "large",
+      "compression": "zstd",
+      "rows": 10000000,
+      "write_ms": 166.54,
+      "read_ms": 30.41,
+      "file_bytes": 95636993
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "medium",
+      "compression": "lz4",
+      "rows": 1000000,
+      "write_ms": 22.92,
+      "read_ms": 3.16,
+      "file_bytes": 11098908
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "medium",
+      "compression": "none",
+      "rows": 1000000,
+      "write_ms": 19.31,
+      "read_ms": 1.8,
+      "file_bytes": 13260974
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "medium",
+      "compression": "snappy",
+      "rows": 1000000,
+      "write_ms": 22.52,
+      "read_ms": 3.76,
+      "file_bytes": 11129395
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "medium",
+      "compression": "zstd",
+      "rows": 1000000,
+      "write_ms": 27.13,
+      "read_ms": 4.63,
+      "file_bytes": 10209931
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "small",
+      "compression": "lz4",
+      "rows": 100000,
+      "write_ms": 2.64,
+      "read_ms": 0.32,
+      "file_bytes": 1110163
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "small",
+      "compression": "none",
+      "rows": 100000,
+      "write_ms": 2.18,
+      "read_ms": 0.18,
+      "file_bytes": 1326537
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "small",
+      "compression": "snappy",
+      "rows": 100000,
+      "write_ms": 2.5,
+      "read_ms": 0.38,
+      "file_bytes": 1113445
+    },
+    {
+      "library": "arrow_rust",
+      "dataset": "small",
+      "compression": "zstd",
+      "rows": 100000,
+      "write_ms": 2.8,
+      "read_ms": 0.47,
+      "file_bytes": 1021272
+    },
+    {
+      "library": "carquet",
+      "dataset": "large",
+      "compression": "lz4",
+      "rows": 10000000,
+      "write_ms": 28.32,
+      "read_ms": 6.91,
+      "file_bytes": 99587597,
+      "read_nommap_ms": 7.93
+    },
+    {
+      "library": "carquet",
+      "dataset": "large",
+      "compression": "none",
+      "rows": 10000000,
+      "write_ms": 44.31,
+      "read_ms": 0.25,
+      "file_bytes": 200013459,
+      "read_nommap_ms": 8.48
+    },
+    {
+      "library": "carquet",
+      "dataset": "large",
+      "compression": "snappy",
+      "rows": 10000000,
+      "write_ms": 27.71,
+      "read_ms": 6.77,
+      "file_bytes": 99497194,
+      "read_nommap_ms": 8.11
+    },
+    {
+      "library": "carquet",
+      "dataset": "large",
+      "compression": "zstd",
+      "rows": 10000000,
+      "write_ms": 28.7,
+      "read_ms": 7.13,
+      "file_bytes": 95635385,
+      "read_nommap_ms": 9.0
+    },
+    {
+      "library": "carquet",
+      "dataset": "medium",
+      "compression": "lz4",
+      "rows": 1000000,
+      "write_ms": 3.66,
+      "read_ms": 0.86,
+      "file_bytes": 9980459,
+      "read_nommap_ms": 1.05
+    },
+    {
+      "library": "carquet",
+      "dataset": "medium",
+      "compression": "none",
+      "rows": 1000000,
+      "write_ms": 5.33,
+      "read_ms": 0.05,
+      "file_bytes": 20004278,
+      "read_nommap_ms": 1.09
+    },
+    {
+      "library": "carquet",
+      "dataset": "medium",
+      "compression": "snappy",
+      "rows": 1000000,
+      "write_ms": 3.98,
+      "read_ms": 0.85,
+      "file_bytes": 10240469,
+      "read_nommap_ms": 1.05
+    },
+    {
+      "library": "carquet",
+      "dataset": "medium",
+      "compression": "zstd",
+      "rows": 1000000,
+      "write_ms": 4.12,
+      "read_ms": 1.08,
+      "file_bytes": 9621206,
+      "read_nommap_ms": 1.43
+    },
+    {
+      "library": "carquet",
+      "dataset": "small",
+      "compression": "lz4",
+      "rows": 100000,
+      "write_ms": 0.38,
+      "read_ms": 0.13,
+      "file_bytes": 997981,
+      "read_nommap_ms": 0.13
+    },
+    {
       "library": "carquet",
       "dataset": "small",
       "compression": "none",
       "rows": 100000,
-      "write_ms": 1.01,
-      "read_ms": 0.01,
+      "write_ms": 0.71,
+      "read_ms": 0.02,
       "file_bytes": 2000499,
       "read_nommap_ms": 0.07
     },
@@ -249,28 +356,28 @@
       "dataset": "small",
       "compression": "snappy",
       "rows": 100000,
-      "write_ms": 1.0,
-      "read_ms": 0.22,
-      "file_bytes": 1112984,
-      "read_nommap_ms": 0.22
+      "write_ms": 0.44,
+      "read_ms": 0.15,
+      "file_bytes": 1023971,
+      "read_nommap_ms": 0.13
     },
     {
       "library": "carquet",
       "dataset": "small",
       "compression": "zstd",
       "rows": 100000,
-      "write_ms": 1.14,
-      "read_ms": 0.22,
-      "file_bytes": 1020801,
-      "read_nommap_ms": 0.22
+      "write_ms": 0.62,
+      "read_ms": 0.23,
+      "file_bytes": 962059,
+      "read_nommap_ms": 0.21
     },
     {
       "library": "duckdb",
       "dataset": "large",
       "compression": "lz4",
       "rows": 10000000,
-      "write_ms": 118.62,
-      "read_ms": 26.66,
+      "write_ms": 115.94,
+      "read_ms": 25.36,
       "file_bytes": 109996713
     },
     {
@@ -278,8 +385,8 @@
       "dataset": "large",
       "compression": "none",
       "rows": 10000000,
-      "write_ms": 115.68,
-      "read_ms": 24.54,
+      "write_ms": 111.84,
+      "read_ms": 23.31,
       "file_bytes": 110865478
     },
     {
@@ -287,8 +394,8 @@
       "dataset": "large",
       "compression": "snappy",
       "rows": 10000000,
-      "write_ms": 118.84,
-      "read_ms": 31.46,
+      "write_ms": 111.53,
+      "read_ms": 25.34,
       "file_bytes": 109607538
     },
     {
@@ -296,8 +403,8 @@
       "dataset": "large",
       "compression": "zstd",
       "rows": 10000000,
-      "write_ms": 132.78,
-      "read_ms": 37.51,
+      "write_ms": 126.59,
+      "read_ms": 36.63,
       "file_bytes": 103939170
     },
     {
@@ -305,8 +412,8 @@
       "dataset": "medium",
       "compression": "lz4",
       "rows": 1000000,
-      "write_ms": 10.59,
-      "read_ms": 3.04,
+      "write_ms": 10.74,
+      "read_ms": 3.11,
       "file_bytes": 12922967
     },
     {
@@ -314,8 +421,8 @@
       "dataset": "medium",
       "compression": "none",
       "rows": 1000000,
-      "write_ms": 10.18,
-      "read_ms": 3.05,
+      "write_ms": 9.92,
+      "read_ms": 2.9,
       "file_bytes": 16888574
     },
     {
@@ -323,8 +430,8 @@
       "dataset": "medium",
       "compression": "snappy",
       "rows": 1000000,
-      "write_ms": 10.41,
-      "read_ms": 3.7,
+      "write_ms": 10.15,
+      "read_ms": 3.58,
       "file_bytes": 12936405
     },
     {
@@ -332,8 +439,8 @@
       "dataset": "medium",
       "compression": "zstd",
       "rows": 1000000,
-      "write_ms": 11.35,
-      "read_ms": 5.16,
+      "write_ms": 11.43,
+      "read_ms": 5.19,
       "file_bytes": 10404552
     },
     {
@@ -341,7 +448,7 @@
       "dataset": "small",
       "compression": "lz4",
       "rows": 100000,
-      "write_ms": 2.75,
+      "write_ms": 2.83,
       "read_ms": 0.72,
       "file_bytes": 1292612
     },
@@ -350,8 +457,8 @@
       "dataset": "small",
       "compression": "none",
       "rows": 100000,
-      "write_ms": 1.79,
-      "read_ms": 0.54,
+      "write_ms": 1.84,
+      "read_ms": 0.58,
       "file_bytes": 1689041
     },
     {
@@ -359,8 +466,8 @@
       "dataset": "small",
       "compression": "snappy",
       "rows": 100000,
-      "write_ms": 2.43,
-      "read_ms": 0.93,
+      "write_ms": 2.5,
+      "read_ms": 0.98,
       "file_bytes": 1293530
     },
     {
@@ -368,8 +475,8 @@
       "dataset": "small",
       "compression": "zstd",
       "rows": 100000,
-      "write_ms": 3.4,
-      "read_ms": 1.59,
+      "write_ms": 3.59,
+      "read_ms": 1.65,
       "file_bytes": 1040444
     },
     {
@@ -377,8 +484,8 @@
       "dataset": "large",
       "compression": "lz4",
       "rows": 10000000,
-      "write_ms": 232.91,
-      "read_ms": 53.65,
+      "write_ms": 237.32,
+      "read_ms": 52.95,
       "file_bytes": 138612356
     },
     {
@@ -386,8 +493,8 @@
       "dataset": "large",
       "compression": "none",
       "rows": 10000000,
-      "write_ms": 56.22,
-      "read_ms": 48.99,
+      "write_ms": 64.28,
+      "read_ms": 44.9,
       "file_bytes": 200004094
     },
     {
@@ -395,8 +502,8 @@
       "dataset": "large",
       "compression": "snappy",
       "rows": 10000000,
-      "write_ms": 194.44,
-      "read_ms": 100.73,
+      "write_ms": 199.04,
+      "read_ms": 100.51,
       "file_bytes": 140576700
     },
     {
@@ -404,8 +511,8 @@
       "dataset": "large",
       "compression": "zstd",
       "rows": 10000000,
-      "write_ms": 321.76,
-      "read_ms": 182.55,
+      "write_ms": 317.78,
+      "read_ms": 185.57,
       "file_bytes": 107512731
     },
     {
@@ -413,8 +520,8 @@
       "dataset": "medium",
       "compression": "lz4",
       "rows": 1000000,
-      "write_ms": 20.85,
-      "read_ms": 5.01,
+      "write_ms": 21.73,
+      "read_ms": 5.08,
       "file_bytes": 13876160
     },
     {
@@ -422,8 +529,8 @@
       "dataset": "medium",
       "compression": "none",
       "rows": 1000000,
-      "write_ms": 7.38,
-      "read_ms": 2.9,
+      "write_ms": 7.64,
+      "read_ms": 2.93,
       "file_bytes": 20003951
     },
     {
@@ -431,8 +538,8 @@
       "dataset": "medium",
       "compression": "snappy",
       "rows": 1000000,
-      "write_ms": 21.27,
-      "read_ms": 9.94,
+      "write_ms": 22.15,
+      "read_ms": 10.07,
       "file_bytes": 14064235
     },
     {
@@ -440,8 +547,8 @@
       "dataset": "medium",
       "compression": "zstd",
       "rows": 1000000,
-      "write_ms": 32.38,
-      "read_ms": 17.71,
+      "write_ms": 33.64,
+      "read_ms": 18.08,
       "file_bytes": 10754026
     },
     {
@@ -449,8 +556,8 @@
       "dataset": "small",
       "compression": "lz4",
       "rows": 100000,
-      "write_ms": 2.15,
-      "read_ms": 0.67,
+      "write_ms": 2.3,
+      "read_ms": 0.73,
       "file_bytes": 1388551
     },
     {
@@ -458,8 +565,8 @@
       "dataset": "small",
       "compression": "none",
       "rows": 100000,
-      "write_ms": 1.0,
-      "read_ms": 0.49,
+      "write_ms": 1.04,
+      "read_ms": 0.54,
       "file_bytes": 2001053
     },
     {
@@ -467,8 +574,8 @@
       "dataset": "small",
       "compression": "snappy",
       "rows": 100000,
-      "write_ms": 2.26,
-      "read_ms": 1.11,
+      "write_ms": 2.38,
+      "read_ms": 1.21,
       "file_bytes": 1406830
     },
     {
@@ -476,17 +583,341 @@
       "dataset": "small",
       "compression": "zstd",
       "rows": 100000,
-      "write_ms": 3.21,
-      "read_ms": 1.98,
+      "write_ms": 3.47,
+      "read_ms": 2.08,
       "file_bytes": 1075763
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "large",
+      "compression": "lz4",
+      "rows": 10000000,
+      "write_ms": 334.07,
+      "read_ms": 796.62,
+      "file_bytes": 135646703
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "large",
+      "compression": "none",
+      "rows": 10000000,
+      "write_ms": 117.82,
+      "read_ms": 780.28,
+      "file_bytes": 200025279
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "large",
+      "compression": "snappy",
+      "rows": 10000000,
+      "write_ms": 362.98,
+      "read_ms": 834.52,
+      "file_bytes": 139524015
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "large",
+      "compression": "zstd",
+      "rows": 10000000,
+      "write_ms": 374.06,
+      "read_ms": 843.63,
+      "file_bytes": 112251604
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "medium",
+      "compression": "lz4",
+      "rows": 1000000,
+      "write_ms": 33.02,
+      "read_ms": 83.32,
+      "file_bytes": 13583613
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "medium",
+      "compression": "none",
+      "rows": 1000000,
+      "write_ms": 11.31,
+      "read_ms": 81.37,
+      "file_bytes": 20006392
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "medium",
+      "compression": "snappy",
+      "rows": 1000000,
+      "write_ms": 36.59,
+      "read_ms": 87.04,
+      "file_bytes": 13927174
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "medium",
+      "compression": "zstd",
+      "rows": 1000000,
+      "write_ms": 37.18,
+      "read_ms": 87.31,
+      "file_bytes": 11242041
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "small",
+      "compression": "lz4",
+      "rows": 100000,
+      "write_ms": 3.46,
+      "read_ms": 11.56,
+      "file_bytes": 1358435
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "small",
+      "compression": "none",
+      "rows": 100000,
+      "write_ms": 1.5,
+      "read_ms": 11.19,
+      "file_bytes": 2000776
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "small",
+      "compression": "snappy",
+      "rows": 100000,
+      "write_ms": 3.8,
+      "read_ms": 11.69,
+      "file_bytes": 1392831
+    },
+    {
+      "library": "parquet_go",
+      "dataset": "small",
+      "compression": "zstd",
+      "rows": 100000,
+      "write_ms": 3.95,
+      "read_ms": 11.91,
+      "file_bytes": 1124506
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "large",
+      "compression": "lz4",
+      "rows": 10000000,
+      "write_ms": 1094.46,
+      "read_ms": 627.65,
+      "file_bytes": 98980817
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "large",
+      "compression": "none",
+      "rows": 10000000,
+      "write_ms": 914.12,
+      "read_ms": 612.26,
+      "file_bytes": 109196146
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "large",
+      "compression": "snappy",
+      "rows": 10000000,
+      "write_ms": 1107.13,
+      "read_ms": 624.34,
+      "file_bytes": 99050939
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "large",
+      "compression": "zstd",
+      "rows": 10000000,
+      "write_ms": 1149.94,
+      "read_ms": 623.44,
+      "file_bytes": 96920245
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "medium",
+      "compression": "lz4",
+      "rows": 1000000,
+      "write_ms": 121.34,
+      "read_ms": 66.77,
+      "file_bytes": 10557233
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "medium",
+      "compression": "none",
+      "rows": 1000000,
+      "write_ms": 111.89,
+      "read_ms": 61.56,
+      "file_bytes": 12313061
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "medium",
+      "compression": "snappy",
+      "rows": 1000000,
+      "write_ms": 126.48,
+      "read_ms": 69.4,
+      "file_bytes": 10590808
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "medium",
+      "compression": "zstd",
+      "rows": 1000000,
+      "write_ms": 127.22,
+      "read_ms": 68.66,
+      "file_bytes": 10024271
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "small",
+      "compression": "lz4",
+      "rows": 100000,
+      "write_ms": 14.25,
+      "read_ms": 10.67,
+      "file_bytes": 1108303
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "small",
+      "compression": "none",
+      "rows": 100000,
+      "write_ms": 12.38,
+      "read_ms": 7.68,
+      "file_bytes": 1324501
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "small",
+      "compression": "snappy",
+      "rows": 100000,
+      "write_ms": 15.85,
+      "read_ms": 9.18,
+      "file_bytes": 1111897
+    },
+    {
+      "library": "parquet_java",
+      "dataset": "small",
+      "compression": "zstd",
+      "rows": 100000,
+      "write_ms": 14.75,
+      "read_ms": 9.76,
+      "file_bytes": 1027026
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "large",
+      "compression": "lz4",
+      "rows": 10000000,
+      "write_ms": 226.84,
+      "read_ms": 69.49,
+      "file_bytes": 138613047
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "large",
+      "compression": "none",
+      "rows": 10000000,
+      "write_ms": 57.15,
+      "read_ms": 24.99,
+      "file_bytes": 200004707
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "large",
+      "compression": "snappy",
+      "rows": 10000000,
+      "write_ms": 191.9,
+      "read_ms": 100.62,
+      "file_bytes": 140692186
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "large",
+      "compression": "zstd",
+      "rows": 10000000,
+      "write_ms": 328.02,
+      "read_ms": 178.73,
+      "file_bytes": 107513720
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "medium",
+      "compression": "lz4",
+      "rows": 1000000,
+      "write_ms": 22.75,
+      "read_ms": 7.35,
+      "file_bytes": 13876852
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "medium",
+      "compression": "none",
+      "rows": 1000000,
+      "write_ms": 6.38,
+      "read_ms": 2.11,
+      "file_bytes": 20004564
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "medium",
+      "compression": "snappy",
+      "rows": 1000000,
+      "write_ms": 23.86,
+      "read_ms": 10.73,
+      "file_bytes": 14076290
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "medium",
+      "compression": "zstd",
+      "rows": 1000000,
+      "write_ms": 34.28,
+      "read_ms": 26.23,
+      "file_bytes": 10754806
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "small",
+      "compression": "lz4",
+      "rows": 100000,
+      "write_ms": 2.46,
+      "read_ms": 1.01,
+      "file_bytes": 1388102
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "small",
+      "compression": "none",
+      "rows": 100000,
+      "write_ms": 0.87,
+      "read_ms": 0.34,
+      "file_bytes": 2000595
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "small",
+      "compression": "snappy",
+      "rows": 100000,
+      "write_ms": 2.55,
+      "read_ms": 1.56,
+      "file_bytes": 1407467
+    },
+    {
+      "library": "parquet_net",
+      "dataset": "small",
+      "compression": "zstd",
+      "rows": 100000,
+      "write_ms": 6.44,
+      "read_ms": 3.01,
+      "file_bytes": 1075322
     },
     {
       "library": "polars",
       "dataset": "large",
       "compression": "lz4",
       "rows": 10000000,
-      "write_ms": 38.88,
-      "read_ms": 27.39,
+      "write_ms": 38.14,
+      "read_ms": 27.11,
       "file_bytes": 109264762
     },
     {
@@ -494,8 +925,8 @@
       "dataset": "large",
       "compression": "none",
       "rows": 10000000,
-      "write_ms": 37.5,
-      "read_ms": 27.6,
+      "write_ms": 36.14,
+      "read_ms": 23.49,
       "file_bytes": 110153033
     },
     {
@@ -503,8 +934,8 @@
       "dataset": "large",
       "compression": "snappy",
       "rows": 10000000,
-      "write_ms": 37.83,
-      "read_ms": 27.45,
+      "write_ms": 35.97,
+      "read_ms": 26.72,
       "file_bytes": 108848940
     },
     {
@@ -512,8 +943,8 @@
       "dataset": "large",
       "compression": "zstd",
       "rows": 10000000,
-      "write_ms": 45.85,
-      "read_ms": 38.56,
+      "write_ms": 45.63,
+      "read_ms": 37.49,
       "file_bytes": 102902770
     },
     {
@@ -521,8 +952,8 @@
       "dataset": "medium",
       "compression": "lz4",
       "rows": 1000000,
-      "write_ms": 4.41,
-      "read_ms": 2.77,
+      "write_ms": 4.42,
+      "read_ms": 2.8,
       "file_bytes": 12054002
     },
     {
@@ -530,7 +961,7 @@
       "dataset": "medium",
       "compression": "none",
       "rows": 1000000,
-      "write_ms": 4.16,
+      "write_ms": 4.45,
       "read_ms": 2.67,
       "file_bytes": 13259445
     },
@@ -539,8 +970,8 @@
       "dataset": "medium",
       "compression": "snappy",
       "rows": 1000000,
-      "write_ms": 4.44,
-      "read_ms": 2.87,
+      "write_ms": 4.21,
+      "read_ms": 2.8,
       "file_bytes": 12011695
     },
     {
@@ -548,8 +979,8 @@
       "dataset": "medium",
       "compression": "zstd",
       "rows": 1000000,
-      "write_ms": 5.32,
-      "read_ms": 3.82,
+      "write_ms": 5.38,
+      "read_ms": 3.84,
       "file_bytes": 10581928
     },
     {
@@ -557,8 +988,8 @@
       "dataset": "small",
       "compression": "lz4",
       "rows": 100000,
-      "write_ms": 0.93,
-      "read_ms": 0.42,
+      "write_ms": 0.95,
+      "read_ms": 0.43,
       "file_bytes": 1205840
     },
     {
@@ -575,8 +1006,8 @@
       "dataset": "small",
       "compression": "snappy",
       "rows": 100000,
-      "write_ms": 0.9,
-      "read_ms": 0.43,
+      "write_ms": 0.88,
+      "read_ms": 0.44,
       "file_bytes": 1201603
     },
     {
@@ -584,8 +1015,8 @@
       "dataset": "small",
       "compression": "zstd",
       "rows": 100000,
-      "write_ms": 1.04,
-      "read_ms": 1.01,
+      "write_ms": 1.03,
+      "read_ms": 1.07,
       "file_bytes": 1058440
     },
     {
@@ -593,78 +1024,78 @@
       "dataset": "large",
       "compression": "lz4",
       "rows": 10000000,
-      "write_ms": 282.64,
-      "read_ms": 28.13,
+      "write_ms": 287.74,
+      "read_ms": 27.06,
       "file_bytes": 129632610,
-      "read_nommap_ms": 39.26
+      "read_nommap_ms": 40.16
     },
     {
       "library": "pyarrow",
       "dataset": "large",
       "compression": "none",
       "rows": 10000000,
-      "write_ms": 155.95,
-      "read_ms": 25.19,
+      "write_ms": 164.55,
+      "read_ms": 24.21,
       "file_bytes": 200119734,
-      "read_nommap_ms": 36.67
+      "read_nommap_ms": 36.24
     },
     {
       "library": "pyarrow",
       "dataset": "large",
       "compression": "snappy",
       "rows": 10000000,
-      "write_ms": 258.72,
-      "read_ms": 38.24,
+      "write_ms": 269.14,
+      "read_ms": 36.19,
       "file_bytes": 131427090,
-      "read_nommap_ms": 47.35
+      "read_nommap_ms": 44.67
     },
     {
       "library": "pyarrow",
       "dataset": "large",
       "compression": "zstd",
       "rows": 10000000,
-      "write_ms": 382.89,
-      "read_ms": 40.75,
+      "write_ms": 382.11,
+      "read_ms": 38.65,
       "file_bytes": 101643796,
-      "read_nommap_ms": 52.45
+      "read_nommap_ms": 53.61
     },
     {
       "library": "pyarrow",
       "dataset": "medium",
       "compression": "lz4",
       "rows": 1000000,
-      "write_ms": 27.78,
-      "read_ms": 2.9,
+      "write_ms": 29.42,
+      "read_ms": 2.84,
       "file_bytes": 12966161,
-      "read_nommap_ms": 4.11
+      "read_nommap_ms": 4.18
     },
     {
       "library": "pyarrow",
       "dataset": "medium",
       "compression": "none",
       "rows": 1000000,
-      "write_ms": 16.81,
-      "read_ms": 2.68,
+      "write_ms": 17.1,
+      "read_ms": 2.59,
       "file_bytes": 20014899,
-      "read_nommap_ms": 4.79
+      "read_nommap_ms": 4.74
     },
     {
       "library": "pyarrow",
       "dataset": "medium",
       "compression": "snappy",
       "rows": 1000000,
-      "write_ms": 26.82,
-      "read_ms": 3.68,
+      "write_ms": 27.99,
+      "read_ms": 3.47,
       "file_bytes": 13146090,
-      "read_nommap_ms": 5.46
+      "read_nommap_ms": 4.94
     },
     {
       "library": "pyarrow",
       "dataset": "medium",
       "compression": "zstd",
       "rows": 1000000,
-      "write_ms": 38.44,
-      "read_ms": 3.78,
+      "write_ms": 38.85,
+      "read_ms": 3.88,
       "file_bytes": 10167660,
       "read_nommap_ms": 4.75
     },
@@ -673,17 +1104,17 @@
       "dataset": "small",
       "compression": "lz4",
       "rows": 100000,
-      "write_ms": 2.89,
-      "read_ms": 0.42,
+      "write_ms": 3.08,
+      "read_ms": 0.43,
       "file_bytes": 1296659,
-      "read_nommap_ms": 0.42
+      "read_nommap_ms": 0.43
     },
     {
       "library": "pyarrow",
       "dataset": "small",
       "compression": "none",
       "rows": 100000,
-      "write_ms": 1.95,
+      "write_ms": 2.04,
       "read_ms": 0.25,
       "file_bytes": 2001590,
       "read_nommap_ms": 0.26
@@ -693,20 +1124,20 @@
       "dataset": "small",
       "compression": "snappy",
       "rows": 100000,
-      "write_ms": 2.8,
-      "read_ms": 0.63,
+      "write_ms": 2.87,
+      "read_ms": 0.66,
       "file_bytes": 1314643,
-      "read_nommap_ms": 0.64
+      "read_nommap_ms": 0.66
     },
     {
       "library": "pyarrow",
       "dataset": "small",
       "compression": "zstd",
       "rows": 100000,
-      "write_ms": 3.8,
-      "read_ms": 0.69,
+      "write_ms": 4.09,
+      "read_ms": 0.72,
       "file_bytes": 1016697,
-      "read_nommap_ms": 0.7
+      "read_nommap_ms": 0.72
     }
   ],
   "arrow_cpp_version": "26.0.1",
@@ -714,240 +1145,8 @@
   "fastparquet_version": "2026.9.0",
   "polars_version": "2.1.0",
   "duckdb_version": "2.0.0",
-  "crossread_results": [
-    {
-      "writer": "arrow_file",
-      "dataset": "large",
-      "compression": "lz4",
-      "carquet_read_ms": 9.17,
-      "arrow_read_ms": 17.08
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "large",
-      "compression": "none",
-      "carquet_read_ms": 0.93,
-      "arrow_read_ms": 13.96
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "large",
-      "compression": "snappy",
-      "carquet_read_ms": 13.89,
-      "arrow_read_ms": 23.36
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "large",
-      "compression": "zstd",
-      "carquet_read_ms": 17.49,
-      "arrow_read_ms": 29.81
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "medium",
-      "compression": "lz4",
-      "carquet_read_ms": 0.96,
-      "arrow_read_ms": 1.83
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "medium",
-      "compression": "none",
-      "carquet_read_ms": 0.11,
-      "arrow_read_ms": 1.56
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "medium",
-      "compression": "snappy",
-      "carquet_read_ms": 1.47,
-      "arrow_read_ms": 2.34
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "medium",
-      "compression": "zstd",
-      "carquet_read_ms": 1.9,
-      "arrow_read_ms": 3.01
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "small",
-      "compression": "lz4",
-      "carquet_read_ms": 0.49,
-      "arrow_read_ms": 0.65
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "small",
-      "compression": "none",
-      "carquet_read_ms": 0.05,
-      "arrow_read_ms": 0.27
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "small",
-      "compression": "snappy",
-      "carquet_read_ms": 0.69,
-      "arrow_read_ms": 0.9
-    },
-    {
-      "writer": "arrow_file",
-      "dataset": "small",
-      "compression": "zstd",
-      "carquet_read_ms": 0.68,
-      "arrow_read_ms": 1.19
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "large",
-      "compression": "lz4",
-      "carquet_read_ms": 7.07,
-      "arrow_read_ms": 18.45
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "large",
-      "compression": "none",
-      "carquet_read_ms": 0.25,
-      "arrow_read_ms": 16.35
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "large",
-      "compression": "snappy",
-      "carquet_read_ms": 6.75,
-      "arrow_read_ms": 17.14
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "large",
-      "compression": "zstd",
-      "carquet_read_ms": 7.58,
-      "arrow_read_ms": 18.32
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "medium",
-      "compression": "lz4",
-      "carquet_read_ms": 0.98,
-      "arrow_read_ms": 2.0
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "medium",
-      "compression": "none",
-      "carquet_read_ms": 0.06,
-      "arrow_read_ms": 1.6
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "medium",
-      "compression": "snappy",
-      "carquet_read_ms": 1.02,
-      "arrow_read_ms": 2.15
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "medium",
-      "compression": "zstd",
-      "carquet_read_ms": 1.3,
-      "arrow_read_ms": 2.3
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "small",
-      "compression": "lz4",
-      "carquet_read_ms": 0.31,
-      "arrow_read_ms": 0.68
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "small",
-      "compression": "none",
-      "carquet_read_ms": 0.04,
-      "arrow_read_ms": 0.33
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "small",
-      "compression": "snappy",
-      "carquet_read_ms": 0.36,
-      "arrow_read_ms": 0.72
-    },
-    {
-      "writer": "carquet_file",
-      "dataset": "small",
-      "compression": "zstd",
-      "carquet_read_ms": 0.38,
-      "arrow_read_ms": 0.88
-    }
-  ],
-  "polars_crossread_results": [
-    {
-      "writer": "carquet",
-      "compression": "none",
-      "carquet_read_ms": 0.25,
-      "polars_read_ms": 30.03,
-      "file_bytes": 200013459,
-      "dataset": "large"
-    },
-    {
-      "writer": "polars",
-      "compression": "none",
-      "carquet_read_ms": 8.39,
-      "polars_read_ms": 23.33,
-      "file_bytes": 110153033,
-      "dataset": "large"
-    },
-    {
-      "writer": "carquet",
-      "compression": "snappy",
-      "carquet_read_ms": 6.75,
-      "polars_read_ms": 31.58,
-      "file_bytes": 99497194,
-      "dataset": "large"
-    },
-    {
-      "writer": "polars",
-      "compression": "snappy",
-      "carquet_read_ms": 9.55,
-      "polars_read_ms": 24.7,
-      "file_bytes": 108848940,
-      "dataset": "large"
-    },
-    {
-      "writer": "carquet",
-      "compression": "zstd",
-      "carquet_read_ms": 7.58,
-      "polars_read_ms": 32.84,
-      "file_bytes": 95635385,
-      "dataset": "large"
-    },
-    {
-      "writer": "polars",
-      "compression": "zstd",
-      "carquet_read_ms": 14.67,
-      "polars_read_ms": 33.99,
-      "file_bytes": 102902770,
-      "dataset": "large"
-    },
-    {
-      "writer": "carquet",
-      "compression": "lz4",
-      "carquet_read_ms": 7.07,
-      "polars_read_ms": 32.2,
-      "file_bytes": 99587597,
-      "dataset": "large"
-    },
-    {
-      "writer": "polars",
-      "compression": "lz4",
-      "carquet_read_ms": 9.43,
-      "polars_read_ms": 24.38,
-      "file_bytes": 109264762,
-      "dataset": "large"
-    }
-  ]
+  "arrow_rust_version": "60.2.0",
+  "parquet_go_version": "0.33.1",
+  "parquet_java_version": "1.17.1",
+  "parquet_net_version": "6.1.0"
 }

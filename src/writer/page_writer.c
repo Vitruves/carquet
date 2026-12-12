@@ -2334,6 +2334,10 @@ carquet_status_t carquet_page_writer_add_dictionary_indices(
     return CARQUET_OK;
 }
 
+carquet_encoding_t carquet_page_writer_encoding(const carquet_page_writer_t* writer) {
+    return writer->encoding;
+}
+
 void carquet_page_writer_set_encoding(carquet_page_writer_t* writer,
                                       carquet_encoding_t encoding) {
     if (writer) writer->encoding = encoding;

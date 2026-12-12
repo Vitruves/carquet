@@ -1,0 +1,15 @@
+[package]
+name = "benchmark_arrow_rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+arrow-array = "=60.2.0"
+arrow-buffer = "=60.2.0"
+arrow-schema = "=60.2.0"
+libc = "0.2"
+parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "snap", "zstd", "lz4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

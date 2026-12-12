@@ -58,7 +58,7 @@
 
 | | |
 |---|---|
-| <img src="res/img/icons/fast.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **Fast** | Writes **1.8–11.2x faster** than Arrow C++ and reads compressed data **1.7–2.6x faster** from the very same file (Apple M3, 10M rows); with a codec, reads are also **3.8–5.5x faster** than polars and **3.7–5.3x faster** than DuckDB. Uncompressed reads are served straight from the mmap in **0.27 ms**. |
+| <img src="res/img/icons/fast.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **Fast** | Writes **2.4–11.2x faster** than Arrow C++ and reads compressed data **1.7–2.6x faster** from the very same file (Apple M3, 10M rows); with a codec, reads are also **3.8–5.5x faster** than polars and **3.7–5.3x faster** than DuckDB. Uncompressed reads are served straight from the mmap in **0.25 ms**. |
 | <img src="res/img/icons/simd.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **SIMD** | 30+ hand-written vector kernels for **SSE4.2, AVX, AVX2, AVX-512, NEON and SVE**: bit-unpacking and RLE levels, dictionary gathers, byte-stream split, min/max statistics, null bitmaps, Snappy / LZ4 match copies. One portable binary picks the widest kernel at runtime, with a scalar fallback. |
 | <img src="res/img/icons/small.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **Small** | Pure C11, a **~500 KB** library (Arrow C++: 50 MB+). Four compression dependencies (zstd, zlib, lz4, brotli), fetched automatically when missing. Builds in under a minute with a single `make` or `xmake`. |
 | <img src="res/img/icons/complete.svg" width="22" height="22" align="absmiddle" alt="" />&nbsp; **Complete** | All physical types and encodings, Snappy / GZIP / LZ4 / ZSTD / Brotli, V1 + V2 pages, nested schemas at any depth, bloom filters, page indexes, statistics-based pruning, append. [Full matrix ↓](#parquet-feature-support) |
@@ -99,10 +99,10 @@ Speed-up of carquet over Arrow C++ at 10M rows (higher = carquet faster):
 | | ARM · Apple M3 | | x86 · Windows (Haswell, MSVC) | | x86 · Linux (EPYC 8124P) | |
 |---|---:|---:|---:|---:|---:|---:|
 | **Codec** | **Write** | **Read** | **Write** | **Read** | **Write** | **Read** |
-| snappy | **7.52x** | **3.16x** | **3.39x** | **1.17x** | **8.70x** | **3.68x** |
-| zstd | **11.2x** | **3.91x** | **3.83x** | **1.13x** | **13.7x** | **2.80x** |
-| lz4 | **8.36x** | **2.40x** | **2.96x** | **1.05x** | **8.91x** | **1.91x** |
-| none | **1.80x** | **53.9x**\* | **2.10x** | **62.0x**\* | **5.16x** | **20.3x**\* |
+| snappy | **8.37x** | **3.25x** | **3.39x** | **1.17x** | **8.70x** | **3.68x** |
+| zstd | **11.4x** | **3.65x** | **3.83x** | **1.13x** | **13.7x** | **2.80x** |
+| lz4 | **8.56x** | **2.49x** | **2.96x** | **1.05x** | **8.91x** | **1.91x** |
+| none | **2.57x** | **55.5x**\* | **2.10x** | **62.0x**\* | **5.16x** | **20.3x**\* |
 
 </div>
 
@@ -410,7 +410,7 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 <br/>
 
-*Carquet 0.9.1, MacBook Air M3, 16GB RAM, macOS 26.5, Arrow C++ 26.0.1, PyArrow 26.0.1, fastparquet 2026.9.0, polars 2.1.0, DuckDB 2.0.0, ZSTD level 1, measured on 2026-12-12. Raw report: [`site/bench.json`](site/bench.json).*
+*Carquet 0.9.1, MacBook Air M3, 16GB RAM, macOS 26.5, Arrow C++ 26.0.1, PyArrow 26.0.1, fastparquet 2026.9.0, polars 2.1.0, DuckDB 2.0.0, Arrow Rust 60.2.0, parquet-go 0.33.1, Parquet Java 1.17.1, Parquet.Net 6.1.0, ZSTD level 1, measured on 2026-12-12. Raw report: [`site/bench.json`](site/bench.json).*
 
 ##### 10M rows vs Arrow C++
 
@@ -418,10 +418,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | Arrow C++ Write | W ratio | Carquet Read | Arrow C++ Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **60.0ms** | 108ms | **1.80x** | **0.27ms** | 14.5ms | **53.9x**\* | 190.7MB |
-| snappy | **29.2ms** | 220ms | **7.52x** | **6.94ms** | 21.9ms | **3.16x** | 94.9MB |
-| zstd | **29.7ms** | 332ms | **11.2x** | **7.04ms** | 27.5ms | **3.91x** | 91.2MB |
-| lz4 | **29.0ms** | 242ms | **8.36x** | **7.13ms** | 17.1ms | **2.40x** | 95.0MB |
+| none | **44.3ms** | 114ms | **2.57x** | **0.25ms** | 13.9ms | **55.5x**\* | 190.7MB |
+| snappy | **27.7ms** | 232ms | **8.37x** | **6.77ms** | 22.0ms | **3.25x** | 94.9MB |
+| zstd | **28.7ms** | 328ms | **11.4x** | **7.13ms** | 26.0ms | **3.65x** | 91.2MB |
+| lz4 | **28.3ms** | 242ms | **8.56x** | **6.91ms** | 17.2ms | **2.49x** | 95.0MB |
 
 </div>
 
@@ -433,10 +433,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | Arrow C++ Write | W ratio | Carquet Read | Arrow C++ Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **5.57ms** | 11.6ms | **2.09x** | **0.05ms** | 1.55ms | **31.0x**\* | 19.1MB |
-| snappy | **4.06ms** | 23.0ms | **5.67x** | **1.14ms** | 2.43ms | **2.13x** | 10.6MB |
-| zstd | **4.56ms** | 33.3ms | **7.30x** | **1.13ms** | 3.02ms | **2.67x** | 9.74MB |
-| lz4 | **4.34ms** | 24.1ms | **5.56x** | **0.87ms** | 1.82ms | **2.09x** | 10.6MB |
+| none | **5.33ms** | 12.0ms | **2.25x** | **0.05ms** | 1.47ms | **29.4x**\* | 19.1MB |
+| snappy | **3.98ms** | 24.4ms | **6.14x** | **0.85ms** | 2.31ms | **2.72x** | 9.77MB |
+| zstd | **4.12ms** | 33.5ms | **8.12x** | **1.08ms** | 2.55ms | **2.36x** | 9.18MB |
+| lz4 | **3.66ms** | 25.5ms | **6.96x** | **0.86ms** | 1.71ms | **1.99x** | 9.52MB |
 
 </div>
 
@@ -448,10 +448,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | Arrow C++ Write | W ratio | Carquet Read | Arrow C++ Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **1.01ms** | 1.58ms | **1.56x** | **0.01ms** | 0.22ms | **22.0x**\* | 1.91MB |
-| snappy | **1.00ms** | 2.47ms | **2.47x** | **0.22ms** | 0.84ms | **3.82x** | 1.06MB |
-| zstd | **1.14ms** | 3.39ms | **2.97x** | **0.22ms** | 1.23ms | **5.59x** | 0.97MB |
-| lz4 | **0.94ms** | 2.51ms | **2.67x** | **0.16ms** | 0.58ms | **3.62x** | 1.06MB |
+| none | **0.71ms** | 1.61ms | **2.27x** | **0.02ms** | 0.22ms | **11.0x**\* | 1.91MB |
+| snappy | **0.44ms** | 2.60ms | **5.91x** | **0.15ms** | 0.90ms | **6.00x** | 0.98MB |
+| zstd | **0.62ms** | 3.61ms | **5.82x** | **0.23ms** | 1.05ms | **4.57x** | 0.92MB |
+| lz4 | **0.38ms** | 2.77ms | **7.29x** | **0.13ms** | 0.63ms | **4.85x** | 0.95MB |
 
 </div>
 
@@ -463,10 +463,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | PyArrow Write | W ratio | Carquet Read | PyArrow Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **60.0ms** | 156ms | **2.60x** | **0.27ms** | 25.2ms | **93.3x**\* | 190.7MB |
-| snappy | **29.2ms** | 259ms | **8.85x** | **6.94ms** | 38.2ms | **5.51x** | 94.9MB |
-| zstd | **29.7ms** | 383ms | **12.9x** | **7.04ms** | 40.8ms | **5.79x** | 91.2MB |
-| lz4 | **29.0ms** | 283ms | **9.76x** | **7.13ms** | 28.1ms | **3.95x** | 95.0MB |
+| none | **44.3ms** | 165ms | **3.71x** | **0.25ms** | 24.2ms | **96.8x**\* | 190.7MB |
+| snappy | **27.7ms** | 269ms | **9.71x** | **6.77ms** | 36.2ms | **5.35x** | 94.9MB |
+| zstd | **28.7ms** | 382ms | **13.3x** | **7.13ms** | 38.6ms | **5.42x** | 91.2MB |
+| lz4 | **28.3ms** | 288ms | **10.2x** | **6.91ms** | 27.1ms | **3.92x** | 95.0MB |
 
 </div>
 
@@ -478,10 +478,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | PyArrow Write | W ratio | Carquet Read | PyArrow Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **5.57ms** | 16.8ms | **3.02x** | **0.05ms** | 2.68ms | **53.6x**\* | 19.1MB |
-| snappy | **4.06ms** | 26.8ms | **6.61x** | **1.14ms** | 3.68ms | **3.23x** | 10.6MB |
-| zstd | **4.56ms** | 38.4ms | **8.43x** | **1.13ms** | 3.78ms | **3.35x** | 9.74MB |
-| lz4 | **4.34ms** | 27.8ms | **6.40x** | **0.87ms** | 2.90ms | **3.33x** | 10.6MB |
+| none | **5.33ms** | 17.1ms | **3.21x** | **0.05ms** | 2.59ms | **51.8x**\* | 19.1MB |
+| snappy | **3.98ms** | 28.0ms | **7.03x** | **0.85ms** | 3.47ms | **4.08x** | 9.77MB |
+| zstd | **4.12ms** | 38.9ms | **9.43x** | **1.08ms** | 3.88ms | **3.59x** | 9.18MB |
+| lz4 | **3.66ms** | 29.4ms | **8.04x** | **0.86ms** | 2.84ms | **3.30x** | 9.52MB |
 
 </div>
 
@@ -493,10 +493,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | PyArrow Write | W ratio | Carquet Read | PyArrow Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **1.01ms** | 1.95ms | **1.93x** | **0.01ms** | 0.25ms | **25.0x**\* | 1.91MB |
-| snappy | **1.00ms** | 2.80ms | **2.80x** | **0.22ms** | 0.63ms | **2.86x** | 1.06MB |
-| zstd | **1.14ms** | 3.80ms | **3.33x** | **0.22ms** | 0.69ms | **3.14x** | 0.97MB |
-| lz4 | **0.94ms** | 2.89ms | **3.07x** | **0.16ms** | 0.42ms | **2.62x** | 1.06MB |
+| none | **0.71ms** | 2.04ms | **2.87x** | **0.02ms** | 0.25ms | **12.5x**\* | 1.91MB |
+| snappy | **0.44ms** | 2.87ms | **6.52x** | **0.15ms** | 0.66ms | **4.40x** | 0.98MB |
+| zstd | **0.62ms** | 4.09ms | **6.60x** | **0.23ms** | 0.72ms | **3.13x** | 0.92MB |
+| lz4 | **0.38ms** | 3.08ms | **8.11x** | **0.13ms** | 0.43ms | **3.31x** | 0.95MB |
 
 </div>
 
@@ -508,10 +508,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | fastparquet Write | W ratio | Carquet Read | fastparquet Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | 60.0ms | **56.2ms** | 0.94x | **0.27ms** | 49.0ms | **181.4x**\* | 190.7MB |
-| snappy | **29.2ms** | 194ms | **6.65x** | **6.94ms** | 101ms | **14.5x** | 94.9MB |
-| zstd | **29.7ms** | 322ms | **10.8x** | **7.04ms** | 183ms | **25.9x** | 91.2MB |
-| lz4 | **29.0ms** | 233ms | **8.04x** | **7.13ms** | 53.6ms | **7.52x** | 95.0MB |
+| none | **44.3ms** | 64.3ms | **1.45x** | **0.25ms** | 44.9ms | **180x**\* | 190.7MB |
+| snappy | **27.7ms** | 199ms | **7.18x** | **6.77ms** | 101ms | **14.8x** | 94.9MB |
+| zstd | **28.7ms** | 318ms | **11.1x** | **7.13ms** | 186ms | **26.0x** | 91.2MB |
+| lz4 | **28.3ms** | 237ms | **8.38x** | **6.91ms** | 53.0ms | **7.66x** | 95.0MB |
 
 </div>
 
@@ -523,10 +523,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | fastparquet Write | W ratio | Carquet Read | fastparquet Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | **5.57ms** | 7.38ms | **1.32x** | **0.05ms** | 2.90ms | **58.0x**\* | 19.1MB |
-| snappy | **4.06ms** | 21.3ms | **5.24x** | **1.14ms** | 9.94ms | **8.72x** | 10.6MB |
-| zstd | **4.56ms** | 32.4ms | **7.10x** | **1.13ms** | 17.7ms | **15.7x** | 9.74MB |
-| lz4 | **4.34ms** | 20.9ms | **4.80x** | **0.87ms** | 5.01ms | **5.76x** | 10.6MB |
+| none | **5.33ms** | 7.64ms | **1.43x** | **0.05ms** | 2.93ms | **58.6x**\* | 19.1MB |
+| snappy | **3.98ms** | 22.1ms | **5.57x** | **0.85ms** | 10.1ms | **11.8x** | 9.77MB |
+| zstd | **4.12ms** | 33.6ms | **8.17x** | **1.08ms** | 18.1ms | **16.7x** | 9.18MB |
+| lz4 | **3.66ms** | 21.7ms | **5.94x** | **0.86ms** | 5.08ms | **5.91x** | 9.52MB |
 
 </div>
 
@@ -538,10 +538,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | fastparquet Write | W ratio | Carquet Read | fastparquet Read | R ratio | Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|
-| none | 1.01ms | **1.00ms** | 0.99x | **0.01ms** | 0.49ms | **49.0x**\* | 1.91MB |
-| snappy | **1.00ms** | 2.26ms | **2.26x** | **0.22ms** | 1.11ms | **5.05x** | 1.06MB |
-| zstd | **1.14ms** | 3.21ms | **2.82x** | **0.22ms** | 1.98ms | **9.00x** | 0.97MB |
-| lz4 | **0.94ms** | 2.15ms | **2.29x** | **0.16ms** | 0.67ms | **4.19x** | 1.06MB |
+| none | **0.71ms** | 1.04ms | **1.46x** | **0.02ms** | 0.54ms | **27.0x**\* | 1.91MB |
+| snappy | **0.44ms** | 2.38ms | **5.41x** | **0.15ms** | 1.21ms | **8.07x** | 0.98MB |
+| zstd | **0.62ms** | 3.47ms | **5.60x** | **0.23ms** | 2.08ms | **9.04x** | 0.92MB |
+| lz4 | **0.38ms** | 2.30ms | **6.05x** | **0.13ms** | 0.73ms | **5.62x** | 0.95MB |
 
 </div>
 
@@ -553,10 +553,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | polars Write | W ratio | Carquet Read | polars Read | R ratio | Carquet Size | polars Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | 60.0ms | **37.5ms** | 0.63x | **0.27ms** | 27.6ms | **102.2x**\* | 190.7MB | 105.1MB |
-| snappy | **29.2ms** | 37.8ms | **1.29x** | **6.94ms** | 27.4ms | **3.96x** | 94.9MB | 103.8MB |
-| zstd | **29.7ms** | 45.9ms | **1.54x** | **7.04ms** | 38.6ms | **5.48x** | 91.2MB | 98.1MB |
-| lz4 | **29.0ms** | 38.9ms | **1.34x** | **7.13ms** | 27.4ms | **3.84x** | 95.0MB | 104.2MB |
+| none | 44.3ms | **36.1ms** | 0.82x | **0.25ms** | 23.5ms | **94.0x**\* | 190.7MB | 105.1MB |
+| snappy | **27.7ms** | 36.0ms | **1.30x** | **6.77ms** | 26.7ms | **3.95x** | 94.9MB | 103.8MB |
+| zstd | **28.7ms** | 45.6ms | **1.59x** | **7.13ms** | 37.5ms | **5.26x** | 91.2MB | 98.1MB |
+| lz4 | **28.3ms** | 38.1ms | **1.35x** | **6.91ms** | 27.1ms | **3.92x** | 95.0MB | 104.2MB |
 
 </div>
 
@@ -568,10 +568,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | polars Write | W ratio | Carquet Read | polars Read | R ratio | Carquet Size | polars Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | 5.57ms | **4.16ms** | 0.75x | **0.05ms** | 2.67ms | **53.4x**\* | 19.1MB | 12.6MB |
-| snappy | **4.06ms** | 4.44ms | **1.09x** | **1.14ms** | 2.87ms | **2.52x** | 10.6MB | 11.5MB |
-| zstd | **4.56ms** | 5.32ms | **1.17x** | **1.13ms** | 3.82ms | **3.38x** | 9.74MB | 10.1MB |
-| lz4 | **4.34ms** | 4.41ms | **1.02x** | **0.87ms** | 2.77ms | **3.18x** | 10.6MB | 11.5MB |
+| none | 5.33ms | **4.45ms** | 0.83x | **0.05ms** | 2.67ms | **53.4x**\* | 19.1MB | 12.6MB |
+| snappy | **3.98ms** | 4.21ms | **1.06x** | **0.85ms** | 2.80ms | **3.29x** | 9.77MB | 11.5MB |
+| zstd | **4.12ms** | 5.38ms | **1.31x** | **1.08ms** | 3.84ms | **3.56x** | 9.18MB | 10.1MB |
+| lz4 | **3.66ms** | 4.42ms | **1.21x** | **0.86ms** | 2.80ms | **3.26x** | 9.52MB | 11.5MB |
 
 </div>
 
@@ -583,10 +583,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | polars Write | W ratio | Carquet Read | polars Read | R ratio | Carquet Size | polars Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | 1.01ms | **0.68ms** | 0.67x | **0.01ms** | 0.32ms | **32.0x**\* | 1.91MB | 1.26MB |
-| snappy | 1.00ms | **0.90ms** | 0.90x | **0.22ms** | 0.43ms | **1.95x** | 1.06MB | 1.15MB |
-| zstd | 1.14ms | **1.04ms** | 0.91x | **0.22ms** | 1.01ms | **4.59x** | 0.97MB | 1.01MB |
-| lz4 | 0.94ms | **0.93ms** | 0.99x | **0.16ms** | 0.42ms | **2.62x** | 1.06MB | 1.15MB |
+| none | 0.71ms | **0.68ms** | 0.96x | **0.02ms** | 0.32ms | **16.0x**\* | 1.91MB | 1.26MB |
+| snappy | **0.44ms** | 0.88ms | **2.00x** | **0.15ms** | 0.44ms | **2.93x** | 0.98MB | 1.15MB |
+| zstd | **0.62ms** | 1.03ms | **1.66x** | **0.23ms** | 1.07ms | **4.65x** | 0.92MB | 1.01MB |
+| lz4 | **0.38ms** | 0.95ms | **2.50x** | **0.13ms** | 0.43ms | **3.31x** | 0.95MB | 1.15MB |
 
 </div>
 
@@ -598,10 +598,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | DuckDB Write | W ratio | Carquet Read | DuckDB Read | R ratio | Carquet Size | DuckDB Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **60.0ms** | 116ms | **1.93x** | **0.27ms** | 24.5ms | **90.9x**\* | 190.7MB | 105.7MB |
-| snappy | **29.2ms** | 119ms | **4.07x** | **6.94ms** | 31.5ms | **4.53x** | 94.9MB | 104.5MB |
-| zstd | **29.7ms** | 133ms | **4.47x** | **7.04ms** | 37.5ms | **5.33x** | 91.2MB | 99.1MB |
-| lz4 | **29.0ms** | 119ms | **4.09x** | **7.13ms** | 26.7ms | **3.74x** | 95.0MB | 104.9MB |
+| none | **44.3ms** | 112ms | **2.52x** | **0.25ms** | 23.3ms | **93.2x**\* | 190.7MB | 105.7MB |
+| snappy | **27.7ms** | 112ms | **4.02x** | **6.77ms** | 25.3ms | **3.74x** | 94.9MB | 104.5MB |
+| zstd | **28.7ms** | 127ms | **4.41x** | **7.13ms** | 36.6ms | **5.14x** | 91.2MB | 99.1MB |
+| lz4 | **28.3ms** | 116ms | **4.09x** | **6.91ms** | 25.4ms | **3.67x** | 95.0MB | 104.9MB |
 
 </div>
 
@@ -613,10 +613,10 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | DuckDB Write | W ratio | Carquet Read | DuckDB Read | R ratio | Carquet Size | DuckDB Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **5.57ms** | 10.2ms | **1.83x** | **0.05ms** | 3.05ms | **61.0x**\* | 19.1MB | 16.1MB |
-| snappy | **4.06ms** | 10.4ms | **2.56x** | **1.14ms** | 3.70ms | **3.25x** | 10.6MB | 12.3MB |
-| zstd | **4.56ms** | 11.3ms | **2.49x** | **1.13ms** | 5.16ms | **4.57x** | 9.74MB | 9.92MB |
-| lz4 | **4.34ms** | 10.6ms | **2.44x** | **0.87ms** | 3.04ms | **3.49x** | 10.6MB | 12.3MB |
+| none | **5.33ms** | 9.92ms | **1.86x** | **0.05ms** | 2.90ms | **58.0x**\* | 19.1MB | 16.1MB |
+| snappy | **3.98ms** | 10.2ms | **2.55x** | **0.85ms** | 3.58ms | **4.21x** | 9.77MB | 12.3MB |
+| zstd | **4.12ms** | 11.4ms | **2.77x** | **1.08ms** | 5.19ms | **4.81x** | 9.18MB | 9.92MB |
+| lz4 | **3.66ms** | 10.7ms | **2.93x** | **0.86ms** | 3.11ms | **3.62x** | 9.52MB | 12.3MB |
 
 </div>
 
@@ -628,10 +628,190 @@ polars uses its own Rust Parquet reader and writer (`use_pyarrow=False`, its def
 
 | Codec | Carquet Write | DuckDB Write | W ratio | Carquet Read | DuckDB Read | R ratio | Carquet Size | DuckDB Size |
 |-------|--------------|---------|---------|-------------|---------|---------|------|------|
-| none | **1.01ms** | 1.79ms | **1.77x** | **0.01ms** | 0.54ms | **54.0x**\* | 1.91MB | 1.61MB |
-| snappy | **1.00ms** | 2.43ms | **2.43x** | **0.22ms** | 0.93ms | **4.23x** | 1.06MB | 1.23MB |
-| zstd | **1.14ms** | 3.40ms | **2.98x** | **0.22ms** | 1.59ms | **7.23x** | 0.97MB | 0.99MB |
-| lz4 | **0.94ms** | 2.75ms | **2.93x** | **0.16ms** | 0.72ms | **4.50x** | 1.06MB | 1.23MB |
+| none | **0.71ms** | 1.84ms | **2.59x** | **0.02ms** | 0.58ms | **29.0x**\* | 1.91MB | 1.61MB |
+| snappy | **0.44ms** | 2.50ms | **5.68x** | **0.15ms** | 0.98ms | **6.53x** | 0.98MB | 1.23MB |
+| zstd | **0.62ms** | 3.59ms | **5.79x** | **0.23ms** | 1.65ms | **7.17x** | 0.92MB | 0.99MB |
+| lz4 | **0.38ms** | 2.83ms | **7.45x** | **0.13ms** | 0.72ms | **5.54x** | 0.95MB | 1.23MB |
+
+</div>
+
+<br/>
+
+##### 10M rows vs Arrow Rust
+
+<div align="center">
+
+| Codec | Carquet Write | Arrow Rust Write | W ratio | Carquet Read | Arrow Rust Read | R ratio | Carquet Size | Arrow Rust Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **44.3ms** | 134ms | **3.03x** | **0.25ms** | 21.8ms | **87.1x**\* | 190.7MB | 105.1MB |
+| snappy | **27.7ms** | 148ms | **5.32x** | **6.77ms** | 26.1ms | **3.86x** | 94.9MB | 94.9MB |
+| zstd | **28.7ms** | 167ms | **5.80x** | **7.13ms** | 30.4ms | **4.27x** | 91.2MB | 91.2MB |
+| lz4 | **28.3ms** | 148ms | **5.22x** | **6.91ms** | 27.8ms | **4.03x** | 95.0MB | 94.9MB |
+
+</div>
+
+<br/>
+
+##### 1M rows vs Arrow Rust
+
+<div align="center">
+
+| Codec | Carquet Write | Arrow Rust Write | W ratio | Carquet Read | Arrow Rust Read | R ratio | Carquet Size | Arrow Rust Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **5.33ms** | 19.3ms | **3.62x** | **0.05ms** | 1.80ms | **36.0x**\* | 19.1MB | 12.6MB |
+| snappy | **3.98ms** | 22.5ms | **5.66x** | **0.85ms** | 3.76ms | **4.42x** | 9.77MB | 10.6MB |
+| zstd | **4.12ms** | 27.1ms | **6.58x** | **1.08ms** | 4.63ms | **4.29x** | 9.18MB | 9.74MB |
+| lz4 | **3.66ms** | 22.9ms | **6.26x** | **0.86ms** | 3.16ms | **3.67x** | 9.52MB | 10.6MB |
+
+</div>
+
+<br/>
+
+##### 100K rows vs Arrow Rust
+
+<div align="center">
+
+| Codec | Carquet Write | Arrow Rust Write | W ratio | Carquet Read | Arrow Rust Read | R ratio | Carquet Size | Arrow Rust Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **0.71ms** | 2.18ms | **3.07x** | **0.02ms** | 0.18ms | **9.00x**\* | 1.91MB | 1.27MB |
+| snappy | **0.44ms** | 2.50ms | **5.68x** | **0.15ms** | 0.38ms | **2.53x** | 0.98MB | 1.06MB |
+| zstd | **0.62ms** | 2.80ms | **4.52x** | **0.23ms** | 0.47ms | **2.04x** | 0.92MB | 0.97MB |
+| lz4 | **0.38ms** | 2.64ms | **6.95x** | **0.13ms** | 0.32ms | **2.46x** | 0.95MB | 1.06MB |
+
+</div>
+
+<br/>
+
+##### 10M rows vs parquet-go
+
+<div align="center">
+
+| Codec | Carquet Write | parquet-go Write | W ratio | Carquet Read | parquet-go Read | R ratio | Carquet Size | parquet-go Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **44.3ms** | 118ms | **2.66x** | **0.25ms** | 780ms | **3121x**\* | 190.7MB | 190.8MB |
+| snappy | **27.7ms** | 363ms | **13.1x** | **6.77ms** | 835ms | **123x** | 94.9MB | 133.1MB |
+| zstd | **28.7ms** | 374ms | **13.0x** | **7.13ms** | 844ms | **118x** | 91.2MB | 107.1MB |
+| lz4 | **28.3ms** | 334ms | **11.8x** | **6.91ms** | 797ms | **115x** | 95.0MB | 129.4MB |
+
+</div>
+
+<br/>
+
+##### 1M rows vs parquet-go
+
+<div align="center">
+
+| Codec | Carquet Write | parquet-go Write | W ratio | Carquet Read | parquet-go Read | R ratio | Carquet Size | parquet-go Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **5.33ms** | 11.3ms | **2.12x** | **0.05ms** | 81.4ms | **1627x**\* | 19.1MB | 19.1MB |
+| snappy | **3.98ms** | 36.6ms | **9.19x** | **0.85ms** | 87.0ms | **102x** | 9.77MB | 13.3MB |
+| zstd | **4.12ms** | 37.2ms | **9.02x** | **1.08ms** | 87.3ms | **80.8x** | 9.18MB | 10.7MB |
+| lz4 | **3.66ms** | 33.0ms | **9.02x** | **0.86ms** | 83.3ms | **96.9x** | 9.52MB | 13.0MB |
+
+</div>
+
+<br/>
+
+##### 100K rows vs parquet-go
+
+<div align="center">
+
+| Codec | Carquet Write | parquet-go Write | W ratio | Carquet Read | parquet-go Read | R ratio | Carquet Size | parquet-go Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **0.71ms** | 1.50ms | **2.11x** | **0.02ms** | 11.2ms | **560x**\* | 1.91MB | 1.91MB |
+| snappy | **0.44ms** | 3.80ms | **8.64x** | **0.15ms** | 11.7ms | **77.9x** | 0.98MB | 1.33MB |
+| zstd | **0.62ms** | 3.95ms | **6.37x** | **0.23ms** | 11.9ms | **51.8x** | 0.92MB | 1.07MB |
+| lz4 | **0.38ms** | 3.46ms | **9.11x** | **0.13ms** | 11.6ms | **88.9x** | 0.95MB | 1.30MB |
+
+</div>
+
+<br/>
+
+##### 10M rows vs Parquet Java
+
+<div align="center">
+
+| Codec | Carquet Write | Parquet Java Write | W ratio | Carquet Read | Parquet Java Read | R ratio | Carquet Size | Parquet Java Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **44.3ms** | 914ms | **20.6x** | **0.25ms** | 612ms | **2449x**\* | 190.7MB | 104.1MB |
+| snappy | **27.7ms** | 1107ms | **40.0x** | **6.77ms** | 624ms | **92.2x** | 94.9MB | 94.5MB |
+| zstd | **28.7ms** | 1150ms | **40.1x** | **7.13ms** | 623ms | **87.4x** | 91.2MB | 92.4MB |
+| lz4 | **28.3ms** | 1094ms | **38.6x** | **6.91ms** | 628ms | **90.8x** | 95.0MB | 94.4MB |
+
+</div>
+
+<br/>
+
+##### 1M rows vs Parquet Java
+
+<div align="center">
+
+| Codec | Carquet Write | Parquet Java Write | W ratio | Carquet Read | Parquet Java Read | R ratio | Carquet Size | Parquet Java Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **5.33ms** | 112ms | **21.0x** | **0.05ms** | 61.6ms | **1231x**\* | 19.1MB | 11.7MB |
+| snappy | **3.98ms** | 126ms | **31.8x** | **0.85ms** | 69.4ms | **81.6x** | 9.77MB | 10.1MB |
+| zstd | **4.12ms** | 127ms | **30.9x** | **1.08ms** | 68.7ms | **63.6x** | 9.18MB | 9.56MB |
+| lz4 | **3.66ms** | 121ms | **33.2x** | **0.86ms** | 66.8ms | **77.6x** | 9.52MB | 10.1MB |
+
+</div>
+
+<br/>
+
+##### 100K rows vs Parquet Java
+
+<div align="center">
+
+| Codec | Carquet Write | Parquet Java Write | W ratio | Carquet Read | Parquet Java Read | R ratio | Carquet Size | Parquet Java Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **0.71ms** | 12.4ms | **17.4x** | **0.02ms** | 7.68ms | **384x**\* | 1.91MB | 1.26MB |
+| snappy | **0.44ms** | 15.8ms | **36.0x** | **0.15ms** | 9.18ms | **61.2x** | 0.98MB | 1.06MB |
+| zstd | **0.62ms** | 14.8ms | **23.8x** | **0.23ms** | 9.76ms | **42.4x** | 0.92MB | 0.98MB |
+| lz4 | **0.38ms** | 14.2ms | **37.5x** | **0.13ms** | 10.7ms | **82.1x** | 0.95MB | 1.06MB |
+
+</div>
+
+<br/>
+
+##### 10M rows vs Parquet.Net
+
+<div align="center">
+
+| Codec | Carquet Write | Parquet.Net Write | W ratio | Carquet Read | Parquet.Net Read | R ratio | Carquet Size | Parquet.Net Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **44.3ms** | 57.1ms | **1.29x** | **0.25ms** | 25.0ms | **100.0x**\* | 190.7MB | 190.7MB |
+| snappy | **27.7ms** | 192ms | **6.93x** | **6.77ms** | 101ms | **14.9x** | 94.9MB | 134.2MB |
+| zstd | **28.7ms** | 328ms | **11.4x** | **7.13ms** | 179ms | **25.1x** | 91.2MB | 102.5MB |
+| lz4 | **28.3ms** | 227ms | **8.01x** | **6.91ms** | 69.5ms | **10.1x** | 95.0MB | 132.2MB |
+
+</div>
+
+<br/>
+
+##### 1M rows vs Parquet.Net
+
+<div align="center">
+
+| Codec | Carquet Write | Parquet.Net Write | W ratio | Carquet Read | Parquet.Net Read | R ratio | Carquet Size | Parquet.Net Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **5.33ms** | 6.38ms | **1.20x** | **0.05ms** | 2.11ms | **42.2x**\* | 19.1MB | 19.1MB |
+| snappy | **3.98ms** | 23.9ms | **5.99x** | **0.85ms** | 10.7ms | **12.6x** | 9.77MB | 13.4MB |
+| zstd | **4.12ms** | 34.3ms | **8.32x** | **1.08ms** | 26.2ms | **24.3x** | 9.18MB | 10.3MB |
+| lz4 | **3.66ms** | 22.8ms | **6.22x** | **0.86ms** | 7.35ms | **8.55x** | 9.52MB | 13.2MB |
+
+</div>
+
+<br/>
+
+##### 100K rows vs Parquet.Net
+
+<div align="center">
+
+| Codec | Carquet Write | Parquet.Net Write | W ratio | Carquet Read | Parquet.Net Read | R ratio | Carquet Size | Parquet.Net Size |
+|-------|--------------|---------|---------|-------------|---------|---------|------|------|
+| none | **0.71ms** | 0.87ms | **1.23x** | **0.02ms** | 0.34ms | **17.0x**\* | 1.91MB | 1.91MB |
+| snappy | **0.44ms** | 2.55ms | **5.80x** | **0.15ms** | 1.56ms | **10.4x** | 0.98MB | 1.34MB |
+| zstd | **0.62ms** | 6.44ms | **10.4x** | **0.23ms** | 3.01ms | **13.1x** | 0.92MB | 1.03MB |
+| lz4 | **0.38ms** | 2.46ms | **6.47x** | **0.13ms** | 1.01ms | **7.77x** | 0.95MB | 1.32MB |
 
 </div>
 

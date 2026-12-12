@@ -11,6 +11,9 @@
 #include "core/allocator.h"
 #include "worker_pool.h"
 #include <stdlib.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 /* ============================================================================
  * Platform Abstraction
@@ -153,13 +156,32 @@ carquet_worker_pool_t* carquet_worker_pool_create(int32_t num_threads) {
         carquet_mem_free(pool);
         return NULL;
     }
+#ifdef __APPLE__
+    /* Pin worker threads to USER_INTERACTIVE QoS on Apple Silicon so the
+     * scheduler keeps parallel decode tasks on P-cores instead of letting a
+     * straggler land on an E-core and stall the barrier. */
+    pthread_attr_t attr;
+    bool have_attr = (pthread_attr_init(&attr) == 0);
+    if (have_attr) {
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    const pthread_attr_t* pattr = have_attr ? &attr : NULL;
+#else
+    const pthread_attr_t* pattr = NULL;
+#endif
     for (int32_t i = 0; i < num_threads; i++) {
-        if (pthread_create(&pool->threads[i], NULL, worker_thread_func, pool) != 0) {
+        if (pthread_create(&pool->threads[i], pattr, worker_thread_func, pool) != 0) {
+#ifdef __APPLE__
+            if (have_attr) pthread_attr_destroy(&attr);
+#endif
             pool->num_threads = i;  /* see the Windows branch */
             carquet_worker_pool_destroy(pool);
             return NULL;
         }
     }
+#ifdef __APPLE__
+    if (have_attr) pthread_attr_destroy(&attr);
+#endif
 #endif
 
     return pool;

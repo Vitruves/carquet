@@ -6,7 +6,7 @@
  *   - Write and read are benchmarked separately
  *   - Page cache is purged between write and read phases (macOS: F_NOCACHE,
  *     Windows: unbuffered copy, see bench_purge_win32.h)
- *   - 3 warmup + 11 measured iterations, trimmed mean (drop min + max, median of 9)
+ *   - 3 warmup + 11 to 51 measured iterations by size, trimmed median
  *   - Data is pre-generated outside timing loops
  *   - Reads are timed twice: with use_mmap = true (the "read" column, as
  *     before) and with use_mmap = false (the C default, "read_nommap")
@@ -326,7 +326,7 @@ static int64_t count_nulls(const uint8_t* bitmap, int64_t count) {
 }
 
 static double benchmark_write(const char* filename, const test_data_t* td,
-                               carquet_compression_t codec) {
+                               carquet_compression_t codec, bool delta) {
     carquet_error_t err = CARQUET_ERROR_INIT;
 
     carquet_field_repetition_t rep = td->nullable ? CARQUET_REPETITION_OPTIONAL
@@ -357,8 +357,13 @@ static double benchmark_write(const char* filename, const test_data_t* td,
         carquet_schema_free(schema);
         return 0.0;
     }
-    if (td->nullable &&
-        carquet_writer_set_column_encoding(writer, 2, CARQUET_ENCODING_RLE_DICTIONARY) != CARQUET_OK) {
+    /* Optional profile for narrow integer differences. Keep the shared
+     * nullable benchmark's dictionary on category. */
+    if ((delta && carquet_writer_set_column_encoding(writer, 0,
+            CARQUET_ENCODING_DELTA_BINARY_PACKED) != CARQUET_OK) ||
+        ((td->nullable || delta) && carquet_writer_set_column_encoding(writer, 2,
+            td->nullable ? CARQUET_ENCODING_RLE_DICTIONARY :
+                           CARQUET_ENCODING_DELTA_BINARY_PACKED) != CARQUET_OK)) {
         fprintf(stderr, "carquet_writer_set_column_encoding failed for %s\n", filename);
         (void)carquet_writer_close(writer);
         carquet_schema_free(schema);
@@ -502,13 +507,15 @@ static double benchmark_read(const char* filename, int expected_rows,
 }
 
 static void run_benchmark(const char* dataset_name, int num_rows, int nullable,
-                          carquet_compression_t codec, const char* compression_name) {
+                          carquet_compression_t codec, const char* compression_name, bool delta) {
+    const char* label = delta ? "carquet_delta" : "carquet";
     char filename[256];
-    snprintf(filename, sizeof(filename), "%s/benchmark_%s_%s_carquet.parquet",
-             get_temp_dir(), dataset_name, compression_name);
+    snprintf(filename, sizeof(filename), "%s/benchmark_%s_%s_%s.parquet",
+             get_temp_dir(), dataset_name, compression_name, label);
 
     printf("\n=== %s (%d rows, %s) ===\n", dataset_name, num_rows, compression_name);
 
+    if (delta) printf("  Explicit DELTA_BINARY_PACKED on %s\n", nullable ? "id" : "id and category");
     test_data_t* td = test_data_create(num_rows, nullable);
     const int64_t* expected_nulls = nullable ? td->null_counts : NULL;
 
@@ -541,13 +548,13 @@ static void run_benchmark(const char* dataset_name, int num_rows, int nullable,
 
     /* Warmup writes */
     for (int i = 0; i < w_warm; i++) {
-        benchmark_write(filename, td, codec);
+        benchmark_write(filename, td, codec, delta);
     }
 
     /* Benchmark writes */
     double write_times[MAX_BENCH_ITERATIONS];
     for (int i = 0; i < w_iters; i++) {
-        write_times[i] = benchmark_write(filename, td, codec);
+        write_times[i] = benchmark_write(filename, td, codec, delta);
     }
 
     long file_size = get_file_size(filename);
@@ -607,8 +614,8 @@ static void run_benchmark(const char* dataset_name, int num_rows, int nullable,
            file_size / (1024.0 * 1024.0), (double)file_size / num_rows);
 
     /* 8th field (read_nommap) is optional for the orchestrator's parser. */
-    printf("CSV:carquet,%s,%s,%d,%.2f,%.2f,%ld,%.2f\n",
-           dataset_name, compression_name, num_rows, write_med, read_med, file_size,
+    printf("CSV:%s,%s,%s,%d,%.2f,%.2f,%ld,%.2f\n",
+           label, dataset_name, compression_name, num_rows, write_med, read_med, file_size,
            read_nommap_med);
 
     /* File is NOT removed here — the orchestrator handles cleanup
@@ -743,7 +750,12 @@ int main(int argc, char* argv[]) {
     };
     int num_compressions = sizeof(compressions) / sizeof(compressions[0]);
 
-    if (argc == 3) {
+    if (argc != 1) {
+        bool delta = argc == 4 && strcmp(argv[3], "--delta") == 0;
+        if (argc != 3 && !delta) {
+            fprintf(stderr, "Usage: %s <dataset> <compression> [--delta]\n", argv[0]);
+            return 1;
+        }
         int d = find_dataset(argv[1], datasets, num_datasets);
         int c = find_compression(argv[2], compressions, num_compressions);
         if (d < 0 || c < 0) {
@@ -753,7 +765,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         run_benchmark(datasets[d].name, datasets[d].rows, datasets[d].nullable,
-                     compressions[c].codec, compressions[c].name);
+                     compressions[c].codec, compressions[c].name, delta);
         return 0;
     }
 
@@ -763,7 +775,7 @@ int main(int argc, char* argv[]) {
         if (datasets[d].nullable) continue;  /* opt-in: pass "<size>_nullable <codec>" */
         for (int c = 0; c < num_compressions; c++) {
             run_benchmark(datasets[d].name, datasets[d].rows, datasets[d].nullable,
-                         compressions[c].codec, compressions[c].name);
+                         compressions[c].codec, compressions[c].name, false);
         }
     }
 

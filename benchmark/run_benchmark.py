@@ -16,7 +16,12 @@ Usage:
     python3 benchmark/run_benchmark.py --no-arrow-cpp  # skip Arrow C++
     python3 benchmark/run_benchmark.py --fastparquet   # also compare fastparquet (opt-in)
     python3 benchmark/run_benchmark.py --polars        # also compare polars' native Parquet (opt-in)
+    python3 benchmark/run_benchmark.py --arro3         # also compare Arrow Rust via arro3.io
     python3 benchmark/run_benchmark.py --duckdb        # also compare DuckDB's native Parquet (opt-in)
+    python3 benchmark/run_benchmark.py --arrow-rust    # also compare native Apache Arrow Rust (opt-in)
+    python3 benchmark/run_benchmark.py --parquet-go    # also compare parquet-go (opt-in)
+    python3 benchmark/run_benchmark.py --parquet-java  # also compare Apache Parquet Java (opt-in)
+    python3 benchmark/run_benchmark.py --parquet-net   # also compare Parquet.Net (opt-in)
     python3 benchmark/run_benchmark.py --nullable      # also run the <size>_nullable configs
     python3 benchmark/run_benchmark.py --quick --nullable-only  # large_nullable only
 
@@ -32,9 +37,11 @@ produce for real data rather than the REQUIRED, dictionary-free best case.
 
 import argparse
 import datetime
+import glob
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -120,11 +127,16 @@ def get_system_info():
 
 def get_benchmark_version(binary):
     """Get version string from a benchmark binary."""
+    return get_cmd_version([binary])
+
+
+def get_cmd_version(cmd_prefix):
+    """Get version string from a benchmark command prefix."""
     try:
         out = subprocess.check_output(
-            [binary, "--version"], stderr=subprocess.DEVNULL, text=True
+            cmd_prefix + ["--version"], stderr=subprocess.DEVNULL, text=True
         ).strip()
-        return out
+        return out or "unknown"
     except Exception:
         return "unknown"
 
@@ -275,34 +287,12 @@ run_benchmark({dataset!r}, {rows}, comp_map[{compression!r}], {compression!r})
     return run_benchmark_process([python, "-c", code], timeout_seconds)
 
 
-def run_fastparquet_single(python, script, dataset, compression, rows, timeout_seconds):
-    """Run fastparquet benchmark for a single config by invoking a helper snippet."""
+def run_python_single(python, script_dir, library, dataset, compression, rows, timeout_seconds):
+    """Run an optional Python benchmark in a fresh interpreter."""
     code = f"""
-import sys, os
-sys.path.insert(0, os.path.dirname({script!r}))
-from benchmark_fastparquet import run_benchmark
-run_benchmark({dataset!r}, {rows}, {compression!r})
-"""
-    return run_benchmark_process([python, "-c", code], timeout_seconds)
-
-
-def run_polars_single(python, script, dataset, compression, rows, timeout_seconds):
-    """Run polars benchmark for a single config by invoking a helper snippet."""
-    code = f"""
-import sys, os
-sys.path.insert(0, os.path.dirname({script!r}))
-from benchmark_polars import run_benchmark
-run_benchmark({dataset!r}, {rows}, {compression!r})
-"""
-    return run_benchmark_process([python, "-c", code], timeout_seconds)
-
-
-def run_duckdb_single(python, script, dataset, compression, rows, timeout_seconds):
-    """Run DuckDB benchmark for a single config by invoking a helper snippet."""
-    code = f"""
-import sys, os
-sys.path.insert(0, os.path.dirname({script!r}))
-from benchmark_duckdb import run_benchmark
+import sys
+sys.path.insert(0, {script_dir!r})
+from benchmark_{library} import run_benchmark
 run_benchmark({dataset!r}, {rows}, {compression!r})
 """
     return run_benchmark_process([python, "-c", code], timeout_seconds)
@@ -608,6 +598,11 @@ COMPETITORS = [
     ("fastparquet", "fastparquet"),
     ("polars", "polars"),
     ("duckdb", "DuckDB"),
+    ("arro3", "arro3 (Rust)"),
+    ("arrow_rust", "Arrow Rust"),
+    ("parquet_go", "parquet-go"),
+    ("parquet_java", "Parquet Java"),
+    ("parquet_net", "Parquet.Net"),
 ]
 
 
@@ -634,9 +629,47 @@ def print_final_tables(results, crossread_results=None):
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
+SETUP_HELP = """\
+setup & run procedures:
+  1. Build Carquet (+ optional Arrow C++):
+       # macOS: brew install apache-arrow
+       # Linux: apt install libarrow-dev libparquet-dev
+       cmake -B build -DCMAKE_BUILD_TYPE=Release \\
+         -DCARQUET_BUILD_BENCHMARKS=ON -DCARQUET_NATIVE_ARCH=ON \\
+         -DCARQUET_BUILD_ARROW_CPP_BENCHMARK=ON
+       cmake --build build -j
+
+  2. Build optional native-language benchmarks:
+       # Apache Arrow Rust
+       cargo build --release --manifest-path benchmark/arrow_rust/Cargo.toml
+       # parquet-go
+       (cd benchmark/parquet_go && go build -o benchmark_parquet_go .)
+       # Apache Parquet Java (requires JDK 21 + Maven)
+       mvn -f benchmark/parquet_java/pom.xml -q package
+       # Parquet.Net (requires .NET SDK)
+       dotnet build benchmark/parquet_net/benchmark_parquet_net.csproj -c Release
+
+  3. Run with all Python & native packages via uv (no manual venv required):
+       uv run --with numpy --with pyarrow --with pandas --with fastparquet \\
+              --with polars --with duckdb --with arro3-io --with arro3-core \\
+              python benchmark/run_benchmark.py --skip-xlarge \\
+              --fastparquet --polars --duckdb --arro3 \\
+              --arrow-rust --parquet-go --parquet-java --parquet-net
+
+     Or quick 10M-row run only:
+       uv run --with numpy --with pyarrow --with pandas --with fastparquet \\
+              --with polars --with duckdb \\
+              python benchmark/run_benchmark.py --quick \\
+              --fastparquet --polars --duckdb \\
+              --arrow-rust --parquet-go --parquet-java --parquet-net
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Carquet benchmark runner with optional Arrow C++, PyArrow, fastparquet, polars and DuckDB comparisons"
+        description="Carquet benchmark runner with optional Arrow C++, PyArrow, fastparquet, polars, DuckDB, Arrow Rust, parquet-go, Parquet Java and Parquet.Net comparisons",
+        epilog=SETUP_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--quick", action="store_true",
                         help="Run only large configs (10M rows, all codecs)")
@@ -662,8 +695,18 @@ def main():
                         help="Also benchmark fastparquet (needs fastparquet + pandas)")
     parser.add_argument("--polars", action="store_true",
                         help="Also benchmark polars' native (Rust) Parquet reader/writer")
+    parser.add_argument("--arro3", action="store_true",
+                        help="Also benchmark Arrow Rust (needs arro3-io, arro3-core and pyarrow)")
     parser.add_argument("--duckdb", action="store_true",
                         help="Also benchmark DuckDB's native Parquet reader/writer (needs duckdb + pyarrow)")
+    parser.add_argument("--arrow-rust", action="store_true",
+                        help="Also benchmark native Apache Arrow Rust (benchmark/arrow_rust)")
+    parser.add_argument("--parquet-go", action="store_true",
+                        help="Also benchmark parquet-go (benchmark/parquet_go)")
+    parser.add_argument("--parquet-java", action="store_true",
+                        help="Also benchmark Apache Parquet Java (benchmark/parquet_java)")
+    parser.add_argument("--parquet-net", action="store_true",
+                        help="Also benchmark Parquet.Net (benchmark/parquet_net)")
     parser.add_argument("--no-carquet", action="store_true",
                         help="Skip Carquet benchmarks")
     parser.add_argument("--iterations", type=int, default=0,
@@ -711,14 +754,18 @@ def main():
     carquet_version = get_benchmark_version(carquet_bin) if not args.no_carquet else "unknown"
     timestamp = datetime.date.today().isoformat()
 
+    missing_py_pkgs = []
+    missing_native_builds = []
+
     has_arrow_cpp = not args.no_arrow_cpp and os.path.isfile(arrow_cpp_bin)
     arrow_cpp_version = get_benchmark_version(arrow_cpp_bin) if has_arrow_cpp else None
     if not args.no_arrow_cpp and not has_arrow_cpp:
         print(f"{YLW}Warning:{RST} Arrow C++ benchmark not built, skipping")
-        print("         Build with -DCARQUET_BUILD_BENCHMARKS=ON "
-              "-DCARQUET_BUILD_ARROW_CPP_BENCHMARK=ON")
-        print("         (requires Arrow/Parquet C++ libs; on macOS: brew install apache-arrow,")
-        print("          or point CMake at a prefix with -DCARQUET_ARROW_CPP_ROOT=/path)")
+        missing_native_builds.append((
+            "Arrow C++",
+            "cmake -B build -DCMAKE_BUILD_TYPE=Release -DCARQUET_BUILD_BENCHMARKS=ON "
+            "-DCARQUET_NATIVE_ARCH=ON -DCARQUET_BUILD_ARROW_CPP_BENCHMARK=ON && cmake --build build -j"
+        ))
 
     # Find Python with pyarrow
     python = sys.executable
@@ -729,55 +776,16 @@ def main():
     if has_pyarrow:
         try:
             out = subprocess.check_output(
-                [python, "-c", "import pyarrow; print(pyarrow.__version__)"],
+                [python, "-c", "import numpy, pyarrow; print(pyarrow.__version__)"],
                 stderr=subprocess.DEVNULL, text=True
             ).strip()
             pyarrow_version = out
         except Exception:
-            print(f"{YLW}Warning:{RST} PyArrow not available, skipping")
+            print(f"{YLW}Warning:{RST} PyArrow not available in {python}, skipping")
             has_pyarrow = False
-
-    has_fastparquet = args.fastparquet
-    fastparquet_script = os.path.join(script_dir, "benchmark_fastparquet.py")
-    fastparquet_version = None
-
-    if has_fastparquet:
-        try:
-            fastparquet_version = subprocess.check_output(
-                [python, "-c", "import fastparquet, pandas; print(fastparquet.__version__)"],
-                stderr=subprocess.DEVNULL, text=True
-            ).strip()
-        except Exception:
-            print(f"{YLW}Warning:{RST} fastparquet (or pandas) not available, skipping")
-            has_fastparquet = False
-
-    has_polars = args.polars
-    polars_script = os.path.join(script_dir, "benchmark_polars.py")
-    polars_version = None
-
-    if has_polars:
-        try:
-            polars_version = subprocess.check_output(
-                [python, "-c", "import polars; print(polars.__version__)"],
-                stderr=subprocess.DEVNULL, text=True
-            ).strip()
-        except Exception:
-            print(f"{YLW}Warning:{RST} polars not available, skipping")
-            has_polars = False
-
-    has_duckdb = args.duckdb
-    duckdb_script = os.path.join(script_dir, "benchmark_duckdb.py")
-    duckdb_version = None
-
-    if has_duckdb:
-        try:
-            duckdb_version = subprocess.check_output(
-                [python, "-c", "import duckdb, pyarrow; print(duckdb.__version__)"],
-                stderr=subprocess.DEVNULL, text=True
-            ).strip()
-        except Exception:
-            print(f"{YLW}Warning:{RST} duckdb (or pyarrow) not available, skipping")
-            has_duckdb = False
+            for pkg in ("numpy", "pyarrow"):
+                if pkg not in missing_py_pkgs:
+                    missing_py_pkgs.append(pkg)
 
     benchmark_runners = []
     if not args.no_carquet:
@@ -801,27 +809,98 @@ def main():
             lambda dataset, compression, rows: run_pyarrow_single(
                 python, pyarrow_script, dataset, compression, rows, args.timeout)
         ))
-    if has_fastparquet:
+    labels = dict(COMPETITORS)
+    optional_versions = {}
+    for library, module, dependencies, uv_pkgs in [
+        ("fastparquet", "fastparquet", "numpy, fastparquet, pandas", ("numpy", "fastparquet", "pandas")),
+        ("polars", "polars", "numpy, polars", ("numpy", "polars")),
+        ("duckdb", "duckdb", "numpy, duckdb, pyarrow", ("numpy", "duckdb", "pyarrow")),
+        ("arro3", "arro3.io", "numpy, arro3.io, arro3.core, pyarrow", ("numpy", "arro3-io", "arro3-core", "pyarrow")),
+    ]:
+        if not getattr(args, library):
+            continue
+        label = labels[library]
+        try:
+            optional_versions[library] = subprocess.check_output(
+                [python, "-c", f"import {dependencies}; print({module}.__version__)"],
+                stderr=subprocess.DEVNULL, text=True
+            ).strip()
+        except subprocess.CalledProcessError:
+            print(f"{YLW}Warning:{RST} {label} unavailable (needs {dependencies}), skipping")
+            for pkg in uv_pkgs:
+                if pkg not in missing_py_pkgs:
+                    missing_py_pkgs.append(pkg)
+            continue
         benchmark_runners.append((
-            "fastparquet",
-            "fastparquet",
-            lambda dataset, compression, rows: run_fastparquet_single(
-                python, fastparquet_script, dataset, compression, rows, args.timeout)
+            library, label,
+            lambda dataset, compression, rows, lib=library: run_python_single(
+                python, script_dir, lib, dataset, compression, rows, args.timeout)
         ))
-    if has_polars:
+
+    # Optional native-language benchmarks (Rust, Go, Java, .NET)
+    parquet_net_dlls = sorted(glob.glob(os.path.join(
+        script_dir, "parquet_net", "bin", "Release", "net*", "benchmark_parquet_net.dll")))
+    native_specs = [
+        (
+            "arrow_rust",
+            os.path.join(script_dir, "arrow_rust", "target", "release", "benchmark_arrow_rust" + exe),
+            lambda p: [p],
+            "cargo build --release --manifest-path benchmark/arrow_rust/Cargo.toml",
+            None,
+        ),
+        (
+            "parquet_go",
+            os.path.join(script_dir, "parquet_go", "benchmark_parquet_go" + exe),
+            lambda p: [p],
+            "(cd benchmark/parquet_go && go build -o benchmark_parquet_go .)",
+            None,
+        ),
+        (
+            "parquet_java",
+            os.path.join(script_dir, "parquet_java", "target", "benchmark-parquet-java.jar"),
+            lambda p: ["java", "-Xmx4g", "-jar", p],
+            "mvn -f benchmark/parquet_java/pom.xml -q package",
+            "java",
+        ),
+        (
+            "parquet_net",
+            parquet_net_dlls[-1] if parquet_net_dlls else os.path.join(
+                script_dir, "parquet_net", "bin", "Release", "net11.0", "benchmark_parquet_net.dll"),
+            lambda p: ["dotnet", p],
+            "dotnet build benchmark/parquet_net/benchmark_parquet_net.csproj -c Release",
+            "dotnet",
+        ),
+    ]
+    for library, artifact_path, make_cmd, build_hint, runtime_bin in native_specs:
+        if not getattr(args, library):
+            continue
+        label = labels[library]
+        if runtime_bin and not shutil.which(runtime_bin):
+            print(f"{YLW}Warning:{RST} {label} runtime '{runtime_bin}' not found in PATH, skipping")
+            missing_native_builds.append((label, f"install '{runtime_bin}', then: {build_hint}"))
+            continue
+        if not os.path.isfile(artifact_path):
+            print(f"{YLW}Warning:{RST} {label} benchmark not built ({artifact_path}), skipping")
+            missing_native_builds.append((label, build_hint))
+            continue
+        cmd_prefix = make_cmd(artifact_path)
+        optional_versions[library] = get_cmd_version(cmd_prefix)
         benchmark_runners.append((
-            "polars",
-            "polars",
-            lambda dataset, compression, rows: run_polars_single(
-                python, polars_script, dataset, compression, rows, args.timeout)
+            library, label,
+            lambda dataset, compression, rows, cmd=cmd_prefix: run_benchmark_process(
+                cmd + [dataset, compression], args.timeout)
         ))
-    if has_duckdb:
-        benchmark_runners.append((
-            "duckdb",
-            "DuckDB",
-            lambda dataset, compression, rows: run_duckdb_single(
-                python, duckdb_script, dataset, compression, rows, args.timeout)
-        ))
+
+    if missing_py_pkgs or missing_native_builds:
+        print()
+        print(f"  {BOLD}Setup hints for skipped benchmarks{RST} (see --help for full instructions):")
+        if missing_py_pkgs:
+            with_flags = " ".join(f"--with {p}" for p in missing_py_pkgs)
+            cli_args = " ".join(sys.argv[1:])
+            print(f"    {DIM}Python (uv):{RST} uv run {with_flags} python benchmark/run_benchmark.py {cli_args}".rstrip())
+        for name, cmd in missing_native_builds:
+            print(f"    {DIM}{name}:{RST} {cmd}")
+        print()
 
     if not benchmark_runners:
         print(f"{RED}Error:{RST} no benchmarks are available to run")
@@ -864,12 +943,8 @@ def main():
         print(f"  {DIM}vs:{RST}   Arrow C++ {arrow_cpp_version}")
     if has_pyarrow:
         print(f"  {DIM}vs:{RST}   PyArrow {pyarrow_version}")
-    if has_fastparquet:
-        print(f"  {DIM}vs:{RST}   fastparquet {fastparquet_version}")
-    if has_polars:
-        print(f"  {DIM}vs:{RST}   polars {polars_version}")
-    if has_duckdb:
-        print(f"  {DIM}vs:{RST}   DuckDB {duckdb_version}")
+    for library, version in optional_versions.items():
+        print(f"  {DIM}vs:{RST}   {labels[library]} {version}")
     zstd_level = get_benchmark_zstd_level()
     iter_desc = f"{args.iterations} iters (override)" if args.iterations > 0 else "11-51 iters by size"
     print(f"  {DIM}cfg:{RST}  {len(configs)} configs, {args.cooldown}s cooldown, "
@@ -921,11 +996,11 @@ def main():
                 nommap = ""
                 if "read_nommap_ms" in result:
                     nommap = f"  {DIM}no-mmap R {fmt_ms(result['read_nommap_ms'])}{RST}"
-                print(f"       {lib_label:<11} W {fmt_ms(result['write_ms'])}  "
+                print(f"       {lib_label:<12} W {fmt_ms(result['write_ms'])}  "
                       f"R {fmt_ms(result['read_ms'])} "
                       f"{DIM}({mr:.0f}M r/s, {sz}, {elapsed:.0f}s){RST}{nommap}")
             else:
-                print(f"       {lib_label:<11} {RED}failed{RST}")
+                print(f"       {lib_label:<12} {RED}failed{RST}")
                 if error_detail:
                     print(f"       {DIM}{error_detail}{RST}")
 
@@ -939,7 +1014,7 @@ def main():
             if carquet_r and other_r:
                 ws = fmt_speedup(carquet_r["write_ms"], other_r["write_ms"])
                 rs = fmt_speedup(carquet_r["read_ms"], other_r["read_ms"])
-                print(f"       {DIM}vs {label:<11} W {ws}  R {rs}{RST}")
+                print(f"       {DIM}vs {label:<12} W {ws}  R {rs}{RST}")
 
         # ── Cross-read: each library reads the other's file ──
         carquet_file = os.path.join(
@@ -1044,12 +1119,8 @@ def main():
         report["arrow_cpp_version"] = arrow_cpp_version
     if pyarrow_version:
         report["pyarrow_version"] = pyarrow_version
-    if fastparquet_version:
-        report["fastparquet_version"] = fastparquet_version
-    if polars_version:
-        report["polars_version"] = polars_version
-    if duckdb_version:
-        report["duckdb_version"] = duckdb_version
+    for library, version in optional_versions.items():
+        report[f"{library}_version"] = version
 
     for (lib, (ds, comp)), r in sorted(results.items()):
         entry = {

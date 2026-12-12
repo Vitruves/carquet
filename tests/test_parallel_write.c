@@ -242,7 +242,13 @@ static int test_async_io_identical(carquet_compression_t codec, int64_t rg_rows,
     carquet_test_temp_path(b, sizeof(b), "aio_off");
     cfg_t on = {codec, 0, 0, 1, true, rg_rows};
     cfg_t off = on; off.async_io = false;
-    int ok = write_file(a, &d, 3, &on) && write_file(b, &d, 3, &off);
+    /* Replace a larger file so both synchronous and background preparation
+     * have to invalidate the old footer and discard its tail. */
+    cfg_t larger = on;
+    larger.codec = CARQUET_COMPRESSION_UNCOMPRESSED;
+    larger.rg_rows = 10000;
+    int ok = write_file(a, &d, 3, &larger) && write_file(b, &d, 3, &larger);
+    if (ok) ok = write_file(a, &d, 3, &on) && write_file(b, &d, 3, &off);
     if (ok) {
         long la = file_size(a), lb = file_size(b);
         ok = la > 0 && la == lb;
@@ -1132,8 +1138,8 @@ static int test_auto_dictionary_choice(void) {
 }
 
 /* The choice is made per chunk: one column (REQUIRED, and OPTIONAL with
- * ~10% nulls) alternates between repeated and distinct row groups, more row
- * groups than the pipeline has slots. */
+ * ~10% nulls) cycles through low cardinality, mostly constant byte planes
+ * and distinct values, with more row groups than the pipeline has slots. */
 static int test_auto_dictionary_per_chunk(void) {
     enum { RG = 20000, NRG = ROWS / RG };
     int64_t* vals = malloc(ROWS * sizeof(int64_t));
@@ -1141,8 +1147,11 @@ static int test_auto_dictionary_per_chunk(void) {
     int16_t* defs = malloc(ROWS * sizeof(int16_t));
     lcg_state = 31;
     for (int i = 0; i < ROWS; i++) {
-        bool repeated = ((i / RG) % 2) == 0;
-        vals[i] = repeated ? (int64_t)(lcg() % 64) - 20 : (int64_t)i * 104729 - 7;
+        switch ((i / RG) % 3) {
+            case 0: vals[i] = (int64_t)(lcg() % 64) - 20; break;
+            case 1: vals[i] = INT64_MIN + (int64_t)(lcg() % 10000); break;
+            default: vals[i] = (int64_t)i * 104729 - 7; break;
+        }
         defs[i] = (lcg() % 10) != 0;
     }
     char path[512];
@@ -1158,6 +1167,7 @@ static int test_auto_dictionary_per_chunk(void) {
     carquet_writer_options_t o; carquet_writer_options_init(&o);
     o.compression = CARQUET_COMPRESSION_ZSTD;
     o.compression_level = 1;
+    o.page_size = 32 * 1024;
     carquet_writer_t* w = ok ? carquet_writer_create(path, s, &o, &err) : NULL;
     ok = w != NULL;
     for (int64_t off = 0; ok && off < ROWS; off += RG) {
@@ -1181,8 +1191,15 @@ static int test_auto_dictionary_per_chunk(void) {
         for (int c = 0; ok && c < 2; c++) {
             carquet_column_chunk_metadata_t m;
             ok = carquet_reader_column_chunk_metadata(r, rg, c, &m) == CARQUET_OK &&
-                 m.has_dictionary_page == ((rg % 2) == 0);
-            if (!ok) { printf("  [auto_dictionary_per_chunk] rg %d col %d: dictionary\n", rg, c); break; }
+                 m.has_dictionary_page == (rg % 3 == 0);
+            bool split = false, dict = false, plain = false;
+            for (int32_t e = 0; ok && e < m.num_encodings; e++) {
+                split |= m.encodings[e] == CARQUET_ENCODING_BYTE_STREAM_SPLIT;
+                dict |= m.encodings[e] == CARQUET_ENCODING_RLE_DICTIONARY;
+                plain |= m.encodings[e] == CARQUET_ENCODING_PLAIN;
+            }
+            ok = ok && split == (rg % 3 == 1) && dict == (rg % 3 == 0) && plain == !split;
+            if (!ok) { printf("  [auto_dictionary_per_chunk] rg %d col %d: encoding\n", rg, c); break; }
             carquet_column_reader_t* cr = carquet_reader_get_column(r, rg, c, &err);
             ok = cr && carquet_column_read_batch(cr, got, RG, c ? gdef : NULL, NULL) == RG;
             if (ok && c == 0) ok = memcmp(got, vals + off, RG * sizeof(int64_t)) == 0;

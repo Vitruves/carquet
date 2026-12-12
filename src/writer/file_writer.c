@@ -414,11 +414,9 @@ struct carquet_writer {
      * 0 when there is none: close cuts whatever is left of it past the new
      * end. */
     int64_t overwrite_old_size;
-    /* Systems that empty an existing file instead (see open_for_truncate):
-     * the first job of the I/O thread does it, and writes the header, so
-     * that releasing the old contents overlaps the input and encode of the
-     * first row group. Settled by writer_io_drain(); open_status is the
-     * job's. */
+    /* On macOS/BSD the first I/O job may prepare an existing file and
+     * write the header while the first row group encodes. writer_io_drain()
+     * collects the job's status before any more access to the stream. */
     bool open_pending;
     carquet_status_t open_status;
 
@@ -1041,11 +1039,10 @@ static carquet_encoding_t effective_column_encoding(
     /* Default encoding policy. Uncompressed columns are PLAIN: that is what
      * the zero-copy read path needs (a dictionary there made reads ~270x
      * slower). With a compression codec, FLOAT/DOUBLE take BYTE_STREAM_SPLIT
-     * (the float byte planes compress far better) and INT32/INT64 take a
-     * dictionary, chunk by chunk, when a sample of the chunk shows enough
-     * repeated values (column_dictionary_is_automatic; a chunk that does not
-     * stays PLAIN and page-parallel): fewer bytes go through the codec and
-     * the disk. Other types are PLAIN; a dictionary on them is an opt-in via
+     * (the float byte planes compress far better) and INT32/INT64 use a
+     * per-chunk sample to choose among dictionary, BYTE_STREAM_SPLIT and
+     * PLAIN (probe_integer_encoding). Other types are PLAIN by default.
+     * A dictionary on them is an opt-in via
      * carquet_writer_set_column_encoding(). */
     if (compression != CARQUET_COMPRESSION_UNCOMPRESSED) {
         if (type == CARQUET_PHYSICAL_FLOAT || type == CARQUET_PHYSICAL_DOUBLE) {
@@ -1447,14 +1444,21 @@ static bool writer_io_ready(carquet_writer_t* writer) {
 }
 
 #if !defined(_WIN32) && !defined(__linux__)
-/* An existing file of at least this size is emptied on the I/O thread. */
-#define DEFERRED_TRUNCATE_MIN_BYTES ((off_t)4 * 1024 * 1024)
+/* The old footer must be invalid before any new page is written. Fall
+ * back to emptying the file when it is too short or pwrite fails. */
+static bool prepare_existing_file(int fd, int64_t overwrite_size) {
+    static const uint8_t no_magic[4] = {0, 0, 0, 0};
+    if (overwrite_size >= 8 &&
+        pwrite(fd, no_magic, sizeof(no_magic), overwrite_size - 4) == (ssize_t)sizeof(no_magic)) {
+        return true;
+    }
+    return ftruncate(fd, 0) == 0;
+}
 
-/* fopen(path, "wb") that leaves the contents of a large existing regular
- * file in place for the caller to drop (*truncate_pending): emptying a
- * 10 MB file takes APFS as long as encoding its replacement. */
-static FILE* open_for_truncate(const char* path, bool* truncate_pending) {
-    *truncate_pending = false;
+static FILE* open_for_write(const char* path, const carquet_writer_options_t* options,
+                            bool* pending, int64_t* old_size) {
+    *pending = false;
+    *old_size = 0;
     int fd = open(path, O_WRONLY | O_CREAT, 0666);
     if (fd < 0) return NULL;
     struct stat st;
@@ -1463,9 +1467,22 @@ static FILE* open_for_truncate(const char* path, bool* truncate_pending) {
         return NULL;
     }
     if (S_ISREG(st.st_mode) && st.st_size > 0) {
-        if (st.st_size >= DEFERRED_TRUNCATE_MIN_BYTES) {
-            *truncate_pending = true;
-        } else if (ftruncate(fd, 0) != 0) {
+        bool compressed = options && options->compression != CARQUET_COMPRESSION_UNCOMPRESSED;
+        bool background = options && options->async_io;
+        bool large = st.st_size >= (off_t)4 * 1024 * 1024;
+#ifdef __APPLE__
+        /* APFS can block even a four-byte overwrite behind dirty pages.
+         * Reuse large files in place and overlap footer invalidation with
+         * encoding. For smaller compressed files, emptying the file in
+         * the background avoids waiting on a partial-page overwrite. */
+        *pending = background && (large || (compressed && st.st_size >= (off_t)512 * 1024));
+        bool truncate_first = *pending && !large;
+#else
+        bool truncate_first = background && compressed && large;
+        *pending = truncate_first;
+#endif
+        if (!truncate_first && st.st_size >= 8) *old_size = (int64_t)st.st_size;
+        if (!*pending && !prepare_existing_file(fd, *old_size)) {
             close(fd);
             return NULL;
         }
@@ -1477,13 +1494,11 @@ static FILE* open_for_truncate(const char* path, bool* truncate_pending) {
 
 static void io_open_task(void* arg) {
     carquet_writer_t* writer = (carquet_writer_t*)arg;
-    writer->open_status = ftruncate(fileno(writer->sink.file), 0) == 0
+    writer->open_status = prepare_existing_file(fileno(writer->sink.file), writer->overwrite_old_size)
         ? write_magic(&writer->sink) : CARQUET_ERROR_FILE_WRITE;
 }
 
-/* Empty the file just opened: on the I/O thread, together with the header,
- * when there is one; here otherwise. */
-static carquet_status_t writer_start_truncate(carquet_writer_t* writer) {
+static carquet_status_t writer_prepare_file(carquet_writer_t* writer) {
     if (writer_io_ready(writer)) {
         writer->open_status = CARQUET_OK;
         writer->open_pending = true;
@@ -1492,7 +1507,7 @@ static carquet_status_t writer_start_truncate(carquet_writer_t* writer) {
         carquet_worker_pool_submit(writer->io_pool, io_open_task, writer);
         return CARQUET_OK;
     }
-    return carquet_ftruncate64(writer->sink.file, 0) == 0
+    return prepare_existing_file(fileno(writer->sink.file), writer->overwrite_old_size)
         ? CARQUET_OK : CARQUET_ERROR_FILE_WRITE;
 }
 #endif
@@ -1666,17 +1681,9 @@ static carquet_status_t record_row_group(carquet_writer_t* writer,
             chunk->encodings[2] = CARQUET_ENCODING_RLE;
             chunk->num_encodings = 3;
         } else {
-            /* Plain column, or dictionary column that fell back to PLAIN. For
-             * the fallback case the data encoding is PLAIN; for an explicitly
-             * non-dictionary column (e.g. BYTE_STREAM_SPLIT) it is the
-             * configured encoding. A configured dictionary encoding that
-             * produced no dictionary page implies a PLAIN fallback. */
-            carquet_encoding_t data_enc = col_info->encoding;
-            if (data_enc == CARQUET_ENCODING_RLE_DICTIONARY ||
-                data_enc == CARQUET_ENCODING_PLAIN_DICTIONARY) {
-                data_enc = CARQUET_ENCODING_PLAIN;
-            }
-            chunk->encodings[0] = data_enc;
+            /* Finalization records the actual data page encoding, including
+             * automatic selection and dictionary fallback. */
+            chunk->encodings[0] = col_info->encoding;
             chunk->encodings[1] = CARQUET_ENCODING_RLE;
             chunk->num_encodings = 2;
         }
@@ -2794,8 +2801,7 @@ static carquet_status_t build_file_metadata(
  * its contents and only its trailing magic is zeroed, which makes it an
  * invalid Parquet file from this point until close, as an emptied one would
  * be, whatever interrupts the write. *old_size is its size (0: nothing to
- * write over); close cuts the file there if the new one ends before. Other
- * systems keep "wb": on APFS writing over a file is the slower of the two. */
+ * write over); close cuts the file there if the new one ends before. */
 static FILE* open_for_overwrite(const char* path, int64_t* old_size) {
     *old_size = 0;
     int fd = open(path, O_WRONLY | O_CREAT, 0666);
@@ -2845,8 +2851,10 @@ carquet_writer_t* carquet_writer_create(
     carquet_writer_sink_init(&writer->sink,
                              open_for_overwrite(path, &writer->overwrite_old_size));
 #elif !defined(_WIN32)
-    bool truncate_pending = false;
-    carquet_writer_sink_init(&writer->sink, open_for_truncate(path, &truncate_pending));
+    bool prepare_pending = false;
+    carquet_writer_sink_init(&writer->sink,
+                             open_for_write(path, options, &prepare_pending,
+                                            &writer->overwrite_old_size));
 #else
     carquet_writer_sink_init(&writer->sink, carquet_fopen(path, "wb"));
 #endif
@@ -2918,10 +2926,10 @@ carquet_writer_t* carquet_writer_create(
     }
 
 #if !defined(_WIN32) && !defined(__linux__)
-    if (truncate_pending && writer_start_truncate(writer) != CARQUET_OK) {
+    if (prepare_pending && writer_prepare_file(writer) != CARQUET_OK) {
         carquet_writer_abort(writer);
         CARQUET_SET_ERROR(error, CARQUET_ERROR_FILE_OPEN,
-                          "Failed to truncate file for writing: %s", path);
+                          "Failed to prepare file for writing: %s", path);
         return NULL;
     }
 #endif

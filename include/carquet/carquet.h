@@ -202,10 +202,10 @@ extern "C" {
 #define CARQUET_VERSION_MINOR 9
 
 /** @brief Patch version number */
-#define CARQUET_VERSION_PATCH 1
+#define CARQUET_VERSION_PATCH 2
 
 /** @brief Version string in "MAJOR.MINOR.PATCH" format */
-#define CARQUET_VERSION_STRING "0.9.1"
+#define CARQUET_VERSION_STRING "0.9.2"
 
 /** @brief Numeric version for compile-time comparisons: (MAJOR * 10000 + MINOR * 100 + PATCH) */
 #define CARQUET_VERSION_NUMBER (CARQUET_VERSION_MAJOR * 10000 + CARQUET_VERSION_MINOR * 100 + CARQUET_VERSION_PATCH)
@@ -3729,10 +3729,11 @@ carquet_status_t carquet_reader_geospatial_statistics(
  * Overrides the automatic encoding selection for this column, which is:
  * - uncompressed columns: PLAIN (what zero-copy reads need);
  * - compressed FLOAT / DOUBLE columns: BYTE_STREAM_SPLIT;
- * - compressed INT32 / INT64 columns: RLE_DICTIONARY for the column chunks
- *   whose values repeat (decided per row group from a sample of the chunk),
- *   PLAIN for the others. Pass CARQUET_ENCODING_PLAIN to never use a
- *   dictionary, CARQUET_ENCODING_RLE_DICTIONARY to always try one (a chunk
+ * - compressed INT32 / INT64 columns: a sample of each chunk selects
+ *   RLE_DICTIONARY for repeated values, BYTE_STREAM_SPLIT when constant
+ *   byte positions make it cheaper than a dictionary, or PLAIN otherwise.
+ *   Pass CARQUET_ENCODING_PLAIN to force PLAIN or
+ *   CARQUET_ENCODING_RLE_DICTIONARY to always try a dictionary (a chunk
  *   still falls back to PLAIN when its dictionary would exceed
  *   dictionary_page_size or every value is distinct);
  * - other types: PLAIN.

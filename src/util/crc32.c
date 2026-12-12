@@ -305,21 +305,81 @@ static uint32_t crc32_fold_pclmul(const uint8_t* buf, size_t len, uint32_t crc) 
 #endif
 
 /* ============================================================================
- * ARMv8: CRC32 instructions
+ * ARMv8: CRC32 + 4-way PMULL (+ optional ARMv8.2 EOR3)
  * ============================================================================ */
 
-#if defined(__aarch64__) && defined(__linux__) && \
+#if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__)) && \
     (defined(__GNUC__) || defined(__clang__))
 #define CARQUET_CRC32_ARMV8 1
 #include <arm_acle.h>
+#include <arm_neon.h>
+
+#if (defined(__clang__) && (__clang_major__ >= 10)) || \
+    (!defined(__clang__) && defined(__GNUC__) && (__GNUC__ >= 9))
+#define CARQUET_CRC32_ARMV8_EOR3 1
+#ifdef __clang__
+#define CARQUET_TARGET_ARMV8_EOR3 __attribute__((target("+crc+crypto+sha3")))
+#else
+#define CARQUET_TARGET_ARMV8_EOR3 __attribute__((target("arch=armv8.2-a+crc+crypto+sha3")))
+#endif
+#endif
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+
+static int apple_sysctl_bool(const char* name) {
+    int val = 0;
+    size_t sz = sizeof(val);
+    return (sysctlbyname(name, &val, &sz, NULL, 0) == 0 && val != 0);
+}
+
+static int cpu_has_armv8_crc(void) {
+    return apple_sysctl_bool("hw.optional.arm.FEAT_CRC32") ||
+           apple_sysctl_bool("hw.optional.armv8_crc32");
+}
+
+static int cpu_has_armv8_pmull(void) {
+    return cpu_has_armv8_crc() &&
+           apple_sysctl_bool("hw.optional.arm.FEAT_PMULL");
+}
+
+#ifdef CARQUET_CRC32_ARMV8_EOR3
+static int cpu_has_armv8_sha3(void) {
+    return cpu_has_armv8_pmull() &&
+           (apple_sysctl_bool("hw.optional.arm.FEAT_SHA3") ||
+            apple_sysctl_bool("hw.optional.armv8_2_sha3"));
+}
+#endif
+
+#elif defined(__linux__)
 #include <sys/auxv.h>
+#ifndef HWCAP_PMULL
+#define HWCAP_PMULL (1 << 4)
+#endif
 #ifndef HWCAP_CRC32
 #define HWCAP_CRC32 (1 << 7)
+#endif
+#ifndef HWCAP_SHA3
+#define HWCAP_SHA3 (1 << 17)
 #endif
 
 static int cpu_has_armv8_crc(void) {
     return (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
 }
+
+static int cpu_has_armv8_pmull(void) {
+    unsigned long hw = getauxval(AT_HWCAP);
+    return (hw & (HWCAP_CRC32 | HWCAP_PMULL)) == (HWCAP_CRC32 | HWCAP_PMULL);
+}
+
+#ifdef CARQUET_CRC32_ARMV8_EOR3
+static int cpu_has_armv8_sha3(void) {
+    unsigned long hw = getauxval(AT_HWCAP);
+    return (hw & (HWCAP_CRC32 | HWCAP_PMULL | HWCAP_SHA3)) ==
+           (HWCAP_CRC32 | HWCAP_PMULL | HWCAP_SHA3);
+}
+#endif
+#endif
 
 __attribute__((target("+crc")))
 static uint32_t crc32_armv8(uint32_t crc, const uint8_t* p, size_t n) {
@@ -352,13 +412,158 @@ static uint32_t crc32_armv8(uint32_t crc, const uint8_t* p, size_t n) {
     }
     return ~crc;
 }
+
+#define CARQUET_CRC32_LOAD_U64X2(ptr) vreinterpretq_u64_u8(vld1q_u8(ptr))
+
+/* Reflected IEEE CRC32 folding constants (64-byte and 16-byte distances). */
+#define CARQUET_CRC32_K1 0x154442bd4ULL /* x^(512+32) mod P(x) */
+#define CARQUET_CRC32_K2 0x1c6e41596ULL /* x^(512-32) mod P(x) */
+#define CARQUET_CRC32_K3 0x1751997d0ULL /* x^(128+32) mod P(x) */
+#define CARQUET_CRC32_K4 0x0ccaa009eULL /* x^(128-32) mod P(x) */
+
+#define CARQUET_CRC32_FOLD_PMULL(x, d, kv) do {                                   \
+    poly64x2_t _xp = vreinterpretq_p64_u64(x);                                    \
+    uint64x2_t _lo = vreinterpretq_u64_p128(                                      \
+        vmull_p64(vgetq_lane_p64(_xp, 0), vgetq_lane_p64((kv), 0)));              \
+    uint64x2_t _hi = vreinterpretq_u64_p128(vmull_high_p64(_xp, (kv)));           \
+    (x) = veorq_u64(veorq_u64(_lo, _hi), (d));                                    \
+} while (0)
+
+__attribute__((target("+crc+crypto")))
+static uint32_t crc32_armv8_pmull(uint32_t crc, const uint8_t* p, size_t n) {
+    if (n < 64) {
+        return crc32_armv8(crc, p, n);
+    }
+
+    const poly64x2_t k1k2 = vreinterpretq_p64_u64(
+        vcombine_u64(vcreate_u64(CARQUET_CRC32_K1), vcreate_u64(CARQUET_CRC32_K2)));
+    const poly64x2_t k3k4 = vreinterpretq_p64_u64(
+        vcombine_u64(vcreate_u64(CARQUET_CRC32_K3), vcreate_u64(CARQUET_CRC32_K4)));
+
+    uint64x2_t init_v = vsetq_lane_u64(0, vdupq_n_u64((uint64_t)(~crc)), 1);
+    uint64x2_t x0 = veorq_u64(CARQUET_CRC32_LOAD_U64X2(p), init_v);
+    uint64x2_t x1 = CARQUET_CRC32_LOAD_U64X2(p + 16);
+    uint64x2_t x2 = CARQUET_CRC32_LOAD_U64X2(p + 32);
+    uint64x2_t x3 = CARQUET_CRC32_LOAD_U64X2(p + 48);
+    p += 64;
+    n -= 64;
+
+    while (n >= 64) {
+        uint64x2_t d0 = CARQUET_CRC32_LOAD_U64X2(p);
+        uint64x2_t d1 = CARQUET_CRC32_LOAD_U64X2(p + 16);
+        uint64x2_t d2 = CARQUET_CRC32_LOAD_U64X2(p + 32);
+        uint64x2_t d3 = CARQUET_CRC32_LOAD_U64X2(p + 48);
+        CARQUET_CRC32_FOLD_PMULL(x0, d0, k1k2);
+        CARQUET_CRC32_FOLD_PMULL(x1, d1, k1k2);
+        CARQUET_CRC32_FOLD_PMULL(x2, d2, k1k2);
+        CARQUET_CRC32_FOLD_PMULL(x3, d3, k1k2);
+        p += 64;
+        n -= 64;
+    }
+
+    CARQUET_CRC32_FOLD_PMULL(x0, x1, k3k4);
+    CARQUET_CRC32_FOLD_PMULL(x0, x2, k3k4);
+    CARQUET_CRC32_FOLD_PMULL(x0, x3, k3k4);
+
+    while (n >= 16) {
+        uint64x2_t d = CARQUET_CRC32_LOAD_U64X2(p);
+        CARQUET_CRC32_FOLD_PMULL(x0, d, k3k4);
+        p += 16;
+        n -= 16;
+    }
+
+    uint32_t c = __crc32d(0, vgetq_lane_u64(x0, 0));
+    c = __crc32d(c, vgetq_lane_u64(x0, 1));
+    while (n >= 8) {
+        uint64_t a;
+        memcpy(&a, p, 8);
+        c = __crc32d(c, a);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        c = __crc32b(c, *p++);
+        n--;
+    }
+    return ~c;
+}
+
+#ifdef CARQUET_CRC32_ARMV8_EOR3
+#define CARQUET_CRC32_FOLD_EOR3(x, d, kv) do {                                    \
+    poly64x2_t _xp = vreinterpretq_p64_u64(x);                                    \
+    uint64x2_t _lo = vreinterpretq_u64_p128(                                      \
+        vmull_p64(vgetq_lane_p64(_xp, 0), vgetq_lane_p64((kv), 0)));              \
+    uint64x2_t _hi = vreinterpretq_u64_p128(vmull_high_p64(_xp, (kv)));           \
+    (x) = veor3q_u64(_lo, _hi, (d));                                              \
+} while (0)
+
+CARQUET_TARGET_ARMV8_EOR3
+static uint32_t crc32_armv8_pmull_eor3(uint32_t crc, const uint8_t* p, size_t n) {
+    if (n < 64) {
+        return crc32_armv8(crc, p, n);
+    }
+
+    const poly64x2_t k1k2 = vreinterpretq_p64_u64(
+        vcombine_u64(vcreate_u64(CARQUET_CRC32_K1), vcreate_u64(CARQUET_CRC32_K2)));
+    const poly64x2_t k3k4 = vreinterpretq_p64_u64(
+        vcombine_u64(vcreate_u64(CARQUET_CRC32_K3), vcreate_u64(CARQUET_CRC32_K4)));
+
+    uint64x2_t init_v = vsetq_lane_u64(0, vdupq_n_u64((uint64_t)(~crc)), 1);
+    uint64x2_t x0 = veorq_u64(CARQUET_CRC32_LOAD_U64X2(p), init_v);
+    uint64x2_t x1 = CARQUET_CRC32_LOAD_U64X2(p + 16);
+    uint64x2_t x2 = CARQUET_CRC32_LOAD_U64X2(p + 32);
+    uint64x2_t x3 = CARQUET_CRC32_LOAD_U64X2(p + 48);
+    p += 64;
+    n -= 64;
+
+    while (n >= 64) {
+        uint64x2_t d0 = CARQUET_CRC32_LOAD_U64X2(p);
+        uint64x2_t d1 = CARQUET_CRC32_LOAD_U64X2(p + 16);
+        uint64x2_t d2 = CARQUET_CRC32_LOAD_U64X2(p + 32);
+        uint64x2_t d3 = CARQUET_CRC32_LOAD_U64X2(p + 48);
+        CARQUET_CRC32_FOLD_EOR3(x0, d0, k1k2);
+        CARQUET_CRC32_FOLD_EOR3(x1, d1, k1k2);
+        CARQUET_CRC32_FOLD_EOR3(x2, d2, k1k2);
+        CARQUET_CRC32_FOLD_EOR3(x3, d3, k1k2);
+        p += 64;
+        n -= 64;
+    }
+
+    CARQUET_CRC32_FOLD_EOR3(x0, x1, k3k4);
+    CARQUET_CRC32_FOLD_EOR3(x0, x2, k3k4);
+    CARQUET_CRC32_FOLD_EOR3(x0, x3, k3k4);
+
+    while (n >= 16) {
+        uint64x2_t d = CARQUET_CRC32_LOAD_U64X2(p);
+        CARQUET_CRC32_FOLD_EOR3(x0, d, k3k4);
+        p += 16;
+        n -= 16;
+    }
+
+    uint32_t c = __crc32d(0, vgetq_lane_u64(x0, 0));
+    c = __crc32d(c, vgetq_lane_u64(x0, 1));
+    while (n >= 8) {
+        uint64_t a;
+        memcpy(&a, p, 8);
+        c = __crc32d(c, a);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        c = __crc32b(c, *p++);
+        n--;
+    }
+    return ~c;
+}
+#endif
 #endif
 
 /* ============================================================================
  * Dispatch
  * ============================================================================ */
 
-/* 0 = not checked yet, 1 = zlib, 2 = PCLMUL, 3 = ARMv8, 4 = AVX512+VPCLMUL.
+/* 0 = not checked yet, 1 = zlib, 2 = PCLMUL, 3 = ARMv8 CRC, 4 = AVX512+VPCLMUL,
+ * 5 = ARMv8 PMULL, 6 = ARMv8 PMULL+EOR3.
  * Threads checking at the same time store the same value using atomics to
  * avoid C11 data races. */
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -394,7 +599,12 @@ static int crc32_impl(void) {
 #endif
         if (cpu_has_pclmul_sse41()) impl = 2;
 #elif defined(CARQUET_CRC32_ARMV8)
-        if (cpu_has_armv8_crc()) impl = 3;
+#ifdef CARQUET_CRC32_ARMV8_EOR3
+        if (cpu_has_armv8_sha3()) impl = 6;
+        else
+#endif
+        if (cpu_has_armv8_pmull()) impl = 5;
+        else if (cpu_has_armv8_crc()) impl = 3;
 #endif
         crc32_store_impl(impl);
     }
@@ -420,6 +630,14 @@ uint32_t carquet_crc32_update(uint32_t crc, const uint8_t* data, size_t length) 
     }
 #endif
 #if defined(CARQUET_CRC32_ARMV8)
+#ifdef CARQUET_CRC32_ARMV8_EOR3
+    if (impl == 6) {
+        return crc32_armv8_pmull_eor3(crc, data, length);
+    }
+#endif
+    if (impl == 5) {
+        return crc32_armv8_pmull(crc, data, length);
+    }
     if (impl == 3) {
         return crc32_armv8(crc, data, length);
     }
