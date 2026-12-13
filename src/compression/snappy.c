@@ -314,6 +314,15 @@ static const uint8_t snappy_masks_offset16[16][16] = {
 
 #if SNAPPY_HAVE_NEON
 
+/* When the pattern length divides 16, one vector repeats across the
+ * fast loop's entire 64-byte output margin without reshuffling. */
+static inline void neon_store_pattern64(uint8_t* op, uint8x16_t pat) {
+    vst1q_u8(op, pat);
+    vst1q_u8(op + 16, pat);
+    vst1q_u8(op + 32, pat);
+    vst1q_u8(op + 48, pat);
+}
+
 static inline uint8x16_t neon_load_pattern(const uint8_t* src, int pattern_size) {
     uint8x16_t gen_mask = vld1q_u8(snappy_masks_offset0[pattern_size]);
     uint8x16_t raw = vld1q_u8(src);
@@ -868,17 +877,14 @@ carquet_status_t carquet_snappy_decompress_diag(
                     copy128(copy_src + 32, op + 32);
                     copy128(copy_src + 48, op + 48);
 #if SNAPPY_HAVE_NEON
+                } else if (copy_offset == 8) {
+                    uint8x16_t pat = vreinterpretq_u8_u64(vdupq_n_u64(load64(copy_src)));
+                    neon_store_pattern64(op, pat);
                 } else if (copy_offset == 2) {
-                    /* Two-byte runs are common in encoded integer pages. */
                     uint16_t word;
                     memcpy(&word, copy_src, sizeof(word));
                     uint8x16_t pat = vreinterpretq_u8_u16(vdupq_n_u16(word));
-                    vst1q_u8(op, pat);
-                    vst1q_u8(op + 16, pat);
-                    if (len > 32) {
-                        vst1q_u8(op + 32, pat);
-                        vst1q_u8(op + 48, pat);
-                    }
+                    neon_store_pattern64(op, pat);
 #endif
                 } else {
 #if SNAPPY_HAVE_NEON
