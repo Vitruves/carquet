@@ -230,7 +230,7 @@ static int test_reason_trailing_input(void) {
 }
 
 /* A maximum short literal followed by a maximum COPY_2 exercises the
- * furthest lookahead in a pair. Leave just enough input to enter AVX2. */
+ * furthest lookahead in a pair. Leave just enough input for the x86 loop. */
 static int test_fast_pair(void) {
     uint8_t src[135], out[191];
     size_t n = put_varint(src, sizeof(out));
@@ -249,7 +249,7 @@ static int test_fast_pair(void) {
     size_t size = 0;
     carquet_snappy_diag_t diag;
     /* Cross the overlap boundary at every available offset, including
-     * one- and two-byte runs and the 16- and 32-byte vector boundaries. */
+     * one-, two- and eight-byte runs and the vector boundaries. */
     for (uint32_t len = 1; len <= 64; ++len) {
         put_varint(src, 60 + len + 67);
         src[second] = SNAP_TAG_COPY2(len);
@@ -277,6 +277,50 @@ static int test_fast_pair(void) {
         assert(diag.tag == src[second] && diag.operand == offset);
     }
     TEST_PASS("snappy_diag/fast_pair");
+    return 0;
+}
+
+/* Start with a long literal so both tags in the next pair are copies.
+ * Repeat the last eight bytes after a short COPY_1, then read back the
+ * full unaligned 64-byte result in the next pair. */
+static int test_fast_copy_chain(void) {
+    uint8_t src[2304], expected[2048 + 11 + 3 * 64 + 128], out[sizeof(expected)];
+    for (unsigned hi = 0; hi < 8; ++hi) {
+        const unsigned offset = (hi << 8) | 63;
+        const unsigned len = 4 + hi;
+        const size_t total = 2048 + len + 3 * 64 + 128;
+        size_t n = put_varint(src, (uint32_t)total);
+        src[n++] = SNAP_TAG_LITERAL(61);
+        src[n++] = 0xff;
+        src[n++] = 7;
+        for (size_t i = 0; i < 2048; ++i)
+            src[n++] = expected[i] = (uint8_t)(i ^ (i >> 8));
+
+        src[n++] = SNAP_TAG_COPY1(len, hi);
+        src[n++] = (uint8_t)offset;
+        memcpy(expected + 2048, expected + 2048 - offset, len);
+        size_t pos = 2048 + len;
+        for (int i = 0; i < 3; ++i) {
+            const uint8_t distance = i == 0 ? 8 : 64;
+            src[n++] = SNAP_TAG_COPY2(64);
+            src[n++] = distance;
+            src[n++] = 0;
+            for (size_t j = 0; j < 64; ++j)
+                expected[pos + j] = expected[pos + j - distance];
+            pos += 64;
+        }
+        /* Leave enough input for the second pair to use the fast loop. */
+        src[n++] = SNAP_TAG_LITERAL(60);
+        src[n++] = 127;
+        memset(src + n, 'x', 128);
+        memset(expected + pos, 'x', 128);
+        n += 128;
+
+        size_t size = 0;
+        assert(carquet_snappy_decompress(src, n, out, total, &size) == CARQUET_OK);
+        assert(size == total && memcmp(out, expected, total) == 0);
+    }
+    TEST_PASS("snappy_diag/fast_copy_chain");
     return 0;
 }
 
@@ -573,6 +617,7 @@ int main(void) {
     if (test_reason_short_output()) return 1;
     if (test_reason_trailing_input()) return 1;
     if (test_fast_pair()) return 1;
+    if (test_fast_copy_chain()) return 1;
     if (test_reason_strings_unique()) return 1;
     if (test_valid_block_reports_ok()) return 1;
     if (test_data_start_offset_resolution()) return 1;

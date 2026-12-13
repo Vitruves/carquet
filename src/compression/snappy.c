@@ -67,6 +67,13 @@
 #define SNAPPY_HAVE_RUNTIME_AVX2 0
 #endif
 
+#if SNAPPY_HAVE_RUNTIME_AVX2 && defined(CARQUET_ENABLE_AVX512) && !defined(_MSC_VER)
+#define SNAPPY_HAVE_RUNTIME_AVX512 1
+#define SNAPPY_AVX512_TARGET __attribute__((target("avx512f,avx2,bmi2,ssse3")))
+#else
+#define SNAPPY_HAVE_RUNTIME_AVX512 0
+#endif
+
 #if SNAPPY_HAVE_SSSE3 || SNAPPY_HAVE_NEON
 #define SNAPPY_HAVE_VECTOR_SHUFFLE 1
 #else
@@ -519,74 +526,102 @@ const char* carquet_snappy_diag_format(const carquet_snappy_diag_t* diag,
     } while (0)
 
 /* ============================================================================
- * x86-64 runtime-dispatched AVX2 + BMI2 + SSSE3 fast decompression loop
+ * x86-64 runtime-dispatched AVX2 / AVX-512 fast decompression loops
  *
  * Portable x86-64 builds (CARQUET_NATIVE_ARCH=OFF, MSVC default) compile
  * snappy.c without -mavx2/-mbmi2. Checking CPUID once at runtime lets those
- * builds use 256-bit copies (for offset >= 32) and BMI2 bzhi without raising
- * the baseline ISA requirement.
+ * builds use wide copies and BMI2 bzhi without raising the baseline ISA.
  * ============================================================================ */
 
 #if SNAPPY_HAVE_RUNTIME_AVX2 && CARQUET_LITTLE_ENDIAN
 
-static int snappy_cpu_has_avx2_bmi2(void) {
+enum { SNAPPY_BASELINE = 1, SNAPPY_AVX2, SNAPPY_AVX512 };
+
+static int snappy_detect_isa(void) {
     unsigned ecx1 = 0, ebx7 = 0;
+    /* SSSE3, OSXSAVE, AVX. Check OSXSAVE before executing XGETBV. */
+    const unsigned required = (1u << 9) | (1u << 27) | (1u << 28);
 #if defined(_MSC_VER) && !defined(__clang__)
     int info[4];
     __cpuid(info, 0);
-    if (info[0] < 7) return 0;
+    if (info[0] < 7) return SNAPPY_BASELINE;
     __cpuid(info, 1);
     ecx1 = (unsigned)info[2];
-    if (!((ecx1 >> 9) & 1) || !((ecx1 >> 27) & 1) || !((ecx1 >> 28) & 1)) return 0;
+    if ((ecx1 & required) != required) return SNAPPY_BASELINE;
     uint64_t xcr0 = (uint64_t)_xgetbv(0);
-    if ((xcr0 & 0x6u) != 0x6u) return 0;
+    if ((xcr0 & 0x6u) != 0x6u) return SNAPPY_BASELINE;
     __cpuidex(info, 7, 0);
     ebx7 = (unsigned)info[1];
 #else
     unsigned eax = 0, ebx = 0, edx = 0, ecx7 = 0;
-    if (!__get_cpuid(0, &eax, &ebx, &ecx1, &edx) || eax < 7) return 0;
-    if (!__get_cpuid(1, &eax, &ebx, &ecx1, &edx)) return 0;
-    if (!((ecx1 >> 9) & 1) || !((ecx1 >> 27) & 1) || !((ecx1 >> 28) & 1)) return 0;
+    if (!__get_cpuid(0, &eax, &ebx, &ecx1, &edx) || eax < 7) return SNAPPY_BASELINE;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx1, &edx)) return SNAPPY_BASELINE;
+    if ((ecx1 & required) != required) return SNAPPY_BASELINE;
     uint32_t xlo, xhi;
     __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
     uint64_t xcr0 = ((uint64_t)xhi << 32) | xlo;
-    if ((xcr0 & 0x6u) != 0x6u) return 0;
-    if (!__get_cpuid_count(7, 0, &eax, &ebx7, &ecx7, &edx)) return 0;
+    if ((xcr0 & 0x6u) != 0x6u) return SNAPPY_BASELINE;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx7, &ecx7, &edx)) return SNAPPY_BASELINE;
 #endif
-    /* AVX2 (ebx bit 5) and BMI2 (ebx bit 8); SSSE3 checked via ecx1 bit 9. */
-    return ((ebx7 >> 5) & 1) && ((ebx7 >> 8) & 1);
+    /* Both loops require AVX2 and BMI2, plus SSSE3 checked above. */
+    if (!(ebx7 & (1u << 5)) || !(ebx7 & (1u << 8))) return SNAPPY_BASELINE;
+#if SNAPPY_HAVE_RUNTIME_AVX512
+    /* XCR0 must also enable opmask, ZMM_Hi256 and Hi16_ZMM. */
+    if ((ebx7 & (1u << 16)) && (xcr0 & 0xE0u) == 0xE0u) return SNAPPY_AVX512;
+#endif
+    return SNAPPY_AVX2;
 }
 
-/* 0 = unchecked, 1 = scalar/SSE, 2 = AVX2+BMI2+SSSE3 */
+static int snappy_isa(void) {
 #if defined(_MSC_VER) && !defined(__clang__)
-static volatile long g_snappy_avx2_state;
-static int snappy_use_avx2(void) {
-    int s = (int)_InterlockedCompareExchange(&g_snappy_avx2_state, 0, 0);
-    if (s == 0) {
-        s = snappy_cpu_has_avx2_bmi2() ? 2 : 1;
-        _InterlockedExchange(&g_snappy_avx2_state, (long)s);
+    static volatile long state;
+    int s = (int)_InterlockedCompareExchange(&state, 0, 0);
+    if (!s) {
+        s = snappy_detect_isa();
+        _InterlockedExchange(&state, (long)s);
     }
-    return s == 2;
-}
 #else
-static int g_snappy_avx2_state;
-static int snappy_use_avx2(void) {
-    int s = __atomic_load_n(&g_snappy_avx2_state, __ATOMIC_RELAXED);
-    if (s == 0) {
-        s = snappy_cpu_has_avx2_bmi2() ? 2 : 1;
-        __atomic_store_n(&g_snappy_avx2_state, s, __ATOMIC_RELAXED);
+    static int state;
+    int s = __atomic_load_n(&state, __ATOMIC_RELAXED);
+    if (!s) {
+        s = snappy_detect_isa();
+        __atomic_store_n(&state, s, __ATOMIC_RELAXED);
     }
-    return s == 2;
-}
 #endif
+    return s;
+}
 
 SNAPPY_AVX2_TARGET
-static void snappy_decompress_fast_avx2(
+static inline void snappy_copy64_avx2(uint8_t* op, const uint8_t* src) {
+    /* Load both halves first since the extra bytes may overlap. */
+    __m256i lo = _mm256_loadu_si256((const __m256i*)src);
+    __m256i hi = _mm256_loadu_si256((const __m256i*)(src + 32));
+    _mm256_storeu_si256((__m256i*)op, lo);
+    _mm256_storeu_si256((__m256i*)(op + 32), hi);
+}
+
+#if SNAPPY_HAVE_RUNTIME_AVX512
+SNAPPY_AVX512_TARGET
+static inline void snappy_copy64_avx512(uint8_t* op, const uint8_t* src) {
+    _mm512_storeu_si512(op, _mm512_loadu_si512(src));
+}
+#endif
+
+/* Inline the loop into each ISA-specific wrapper so the choice of copy
+ * instruction is constant throughout a page. */
+SNAPPY_AVX2_TARGET
+#if defined(_MSC_VER)
+static __forceinline
+#else
+static inline __attribute__((always_inline))
+#endif
+void snappy_decompress_fast_x86(
     const uint8_t** ip_io,
     const uint8_t* ip_fast_limit,
     uint8_t* dst,
     uint8_t** op_io,
-    uint8_t* op_fast_limit) {
+    uint8_t* op_fast_limit,
+    void (*copy_bytes)(uint8_t*, const uint8_t*)) {
 
     const uint8_t* ip = *ip_io;
     ptrdiff_t produced = *op_io - dst;
@@ -601,24 +636,31 @@ static void snappy_decompress_fast_avx2(
             uint32_t entry = kFastTagTable[tag];
             if (SNAPPY_PREDICT_FALSE(entry == 0)) goto done;
 
-            /* As in Snappy's AdvanceToNextTagX86Optimized, issue both
-             * loads before selecting the next tag. Volatile keeps Clang
-             * from merging them into a single load after the selection. */
+            /* Load both candidates before selecting the next tag. On GCC,
+             * isolate the three uses of the same condition so it emits
+             * independent conditional moves instead of a branch per tag. */
             size_t type = tag & 3u;
             size_t literal_len = (tag >> 2) + 1;
+#if defined(__GNUC__) && !defined(_MSC_VER)
+            size_t copy_tag = ip[type];
+            size_t literal_tag = ip[literal_len];
+            __asm__("" : : "r"(copy_tag), "r"(literal_tag));
+#else
             const volatile uint8_t* lookahead = ip;
             size_t copy_tag = lookahead[type];
-#if defined(__clang__) && !defined(_MSC_VER)
-            /* Keep the load's zero extension through the selection. Otherwise
-             * Clang inserts another movzbl on the next iteration's tag. */
-            __asm__("" : : "r"(copy_tag));
-#endif
             size_t literal_tag = lookahead[literal_len];
+#endif
             size_t next_tag = type ? copy_tag : literal_tag;
-            const uint8_t* next_ip = ip + 1 + (type ? type : literal_len);
+#if defined(__GNUC__) && !defined(__clang__)
+            __asm__("" : "+r"(type));
+#endif
+            const uint8_t* next_ip = type ? ip + type + 1 : ip + literal_len + 1;
+#if defined(__GNUC__) && !defined(__clang__)
+            __asm__("" : "+r"(type));
+#endif
 
-            uint32_t trailer = _bzhi_u32(load32(ip), (unsigned)type * 8u);
-            uint32_t copy_offset = (entry & 0xFF00u) | trailer;
+            size_t trailer = _bzhi_u32(load32(ip), (unsigned)type * 8u);
+            size_t copy_offset = (entry & 0xFF00u) | trailer;
             /* Only early literals can legitimately underflow here (their
              * dummy offset is 256). Check zero in the small-offset path. */
             ptrdiff_t pos = produced - (ptrdiff_t)copy_offset;
@@ -628,17 +670,18 @@ static void snappy_decompress_fast_avx2(
             uint8_t* op = dst + produced;
             const uint8_t* copy_src = type ? dst + pos : ip;
             if (SNAPPY_PREDICT_TRUE(copy_offset >= len)) {
-                /* All required bytes are available, even for short offsets.
-                 * Load both halves first since the extra bytes may overlap. */
-                __m256i lo = _mm256_loadu_si256((const __m256i*)copy_src);
-                __m256i hi = _mm256_loadu_si256((const __m256i*)(copy_src + 32));
-                _mm256_storeu_si256((__m256i*)op, lo);
-                _mm256_storeu_si256((__m256i*)(op + 32), hi);
-            } else if (copy_offset <= 2) {
+                copy_bytes(op, copy_src);
+            } else if (copy_offset <= 2 || copy_offset == 8) {
                 if (copy_offset == 0) goto done;
-                /* Expand one- and two-byte runs with a single broadcast. */
+                /* Repeated INT64 values often give an eight-byte period.
+                 * Broadcast the pattern once and use the same 64-byte
+                 * output slop as the non-overlapping path above. */
                 __m256i pat;
-                if (copy_offset == 1) {
+                if (copy_offset == 8) {
+                    int64_t word;
+                    memcpy(&word, copy_src, sizeof(word));
+                    pat = _mm256_set1_epi64x(word);
+                } else if (copy_offset == 1) {
                     pat = _mm256_set1_epi8((char)*copy_src);
                 } else {
                     int16_t word;
@@ -646,7 +689,7 @@ static void snappy_decompress_fast_avx2(
                     pat = _mm256_set1_epi16(word);
                 }
                 _mm256_storeu_si256((__m256i*)op, pat);
-                if (len > 32) _mm256_storeu_si256((__m256i*)(op + 32), pat);
+                _mm256_storeu_si256((__m256i*)(op + 32), pat);
             } else if (copy_offset >= 16) {
                 copy128(copy_src, op);
                 copy128(copy_src + 16, op + 16);
@@ -680,6 +723,22 @@ done:
     *ip_io = ip - 1;
     *op_io = dst + produced;
 }
+
+SNAPPY_AVX2_TARGET
+static void snappy_decompress_fast_avx2(
+    const uint8_t** ip, const uint8_t* ip_limit, uint8_t* dst,
+    uint8_t** op, uint8_t* op_limit) {
+    snappy_decompress_fast_x86(ip, ip_limit, dst, op, op_limit, snappy_copy64_avx2);
+}
+
+#if SNAPPY_HAVE_RUNTIME_AVX512
+SNAPPY_AVX512_TARGET
+static void snappy_decompress_fast_avx512(
+    const uint8_t** ip, const uint8_t* ip_limit, uint8_t* dst,
+    uint8_t** op, uint8_t* op_limit) {
+    snappy_decompress_fast_x86(ip, ip_limit, dst, op, op_limit, snappy_copy64_avx512);
+}
+#endif
 
 #endif /* SNAPPY_HAVE_RUNTIME_AVX2 && CARQUET_LITTLE_ENDIAN */
 
@@ -738,14 +797,16 @@ carquet_status_t carquet_snappy_decompress_diag(
         ? (op_end - SNAPPY_SLOP_BYTES + 1) : dst;
 #if CARQUET_LITTLE_ENDIAN
     /* Each fast token can write 64 bytes, advance the input by up to
-     * 61 bytes and look ahead through ip[64] after its tag. The AVX2
-     * loop checks both limits once per pair of tokens. */
+     * 61 bytes and look ahead through ip[64] after its tag. The x86
+     * loops check both limits once per pair of tokens. */
     size_t slop = SNAPPY_SLOP_BYTES;
 #if SNAPPY_HAVE_RUNTIME_AVX2
-    const int use_avx2 = uncompressed_len > 2 * SNAPPY_SLOP_BYTES &&
-                         (size_t)(ip_end - ip) > 2 * SNAPPY_SLOP_BYTES + 4 &&
-                         snappy_use_avx2();
-    if (use_avx2) slop *= 2;
+    int isa = SNAPPY_BASELINE;
+    if (uncompressed_len > 2 * SNAPPY_SLOP_BYTES &&
+        (size_t)(ip_end - ip) > 2 * SNAPPY_SLOP_BYTES + 4) {
+        isa = snappy_isa();
+        if (isa != SNAPPY_BASELINE) slop *= 2;
+    }
 #endif
     const uint8_t* const ip_fast_limit =
         ((size_t)(ip_end - ip) > slop + 4) ? (ip_end - slop - 4) : ip;
@@ -757,7 +818,12 @@ carquet_status_t carquet_snappy_decompress_diag(
 #if CARQUET_LITTLE_ENDIAN
         if (SNAPPY_PREDICT_TRUE(ip < ip_fast_limit && op < op_fast_limit)) {
 #if SNAPPY_HAVE_RUNTIME_AVX2
-            if (SNAPPY_PREDICT_TRUE(use_avx2)) {
+#if SNAPPY_HAVE_RUNTIME_AVX512
+            if (isa == SNAPPY_AVX512) {
+                snappy_decompress_fast_avx512(&ip, ip_fast_limit, dst, &op, op_fast_limit);
+            } else
+#endif
+            if (SNAPPY_PREDICT_TRUE(isa == SNAPPY_AVX2)) {
                 snappy_decompress_fast_avx2(&ip, ip_fast_limit, dst, &op, op_fast_limit);
             } else
 #endif
