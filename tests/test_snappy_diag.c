@@ -229,6 +229,57 @@ static int test_reason_trailing_input(void) {
     return 0;
 }
 
+/* A maximum short literal followed by a maximum COPY_2 exercises the
+ * furthest lookahead in a pair. Leave just enough input to enter AVX2. */
+static int test_fast_pair(void) {
+    uint8_t src[135], out[191];
+    size_t n = put_varint(src, sizeof(out));
+    src[n++] = SNAP_TAG_LITERAL(59);
+    for (int i = 0; i < 60; ++i) src[n++] = (uint8_t)i;
+    const size_t second = n;
+    src[n++] = SNAP_TAG_COPY2(64);
+    src[n++] = 60;
+    src[n++] = 0;
+    src[n++] = SNAP_TAG_LITERAL(60);
+    src[n++] = 66; /* 67-byte literal */
+    memset(src + n, 'x', 67);
+    n += 67;
+    assert(n == sizeof(src));
+
+    size_t size = 0;
+    carquet_snappy_diag_t diag;
+    /* Cross the overlap boundary at every available offset, including
+     * one- and two-byte runs and the 16- and 32-byte vector boundaries. */
+    for (uint32_t len = 1; len <= 64; ++len) {
+        put_varint(src, 60 + len + 67);
+        src[second] = SNAP_TAG_COPY2(len);
+        for (uint8_t offset = 1; offset <= 60; ++offset) {
+            src[second + 1] = offset;
+            assert(carquet_snappy_decompress_diag(src, n, out, sizeof(out), &size, &diag)
+                   == CARQUET_OK);
+            assert(size == 60 + len + 67);
+            for (size_t i = 0; i < 60; ++i) assert(out[i] == i);
+            for (size_t i = 60; i < 60 + len; ++i) assert(out[i] == out[i - offset]);
+            for (size_t i = 60 + len; i < size; ++i) assert(out[i] == 'x');
+        }
+    }
+
+    /* Reject the second token without losing the first token's progress. */
+    const uint8_t invalid_offsets[] = {0, 61};
+    for (size_t i = 0; i < sizeof(invalid_offsets); ++i) {
+        uint8_t offset = invalid_offsets[i];
+        src[second + 1] = offset;
+        assert(carquet_snappy_decompress_diag(src, n, out, sizeof(out), &size, &diag)
+               == CARQUET_ERROR_INVALID_COMPRESSED_DATA);
+        assert(diag.reason == (offset == 0 ? CARQUET_SNAPPY_ERR_COPY_OFFSET_ZERO
+                                           : CARQUET_SNAPPY_ERR_COPY_OFFSET_RANGE));
+        assert(diag.input_pos == second && diag.output_pos == 60);
+        assert(diag.tag == src[second] && diag.operand == offset);
+    }
+    TEST_PASS("snappy_diag/fast_pair");
+    return 0;
+}
+
 /* Every reason must map to its own string, and no two may collide. */
 static int test_reason_strings_unique(void) {
     const carquet_snappy_reason_t all[] = {
@@ -521,6 +572,7 @@ int main(void) {
     if (test_reason_copy_output()) return 1;
     if (test_reason_short_output()) return 1;
     if (test_reason_trailing_input()) return 1;
+    if (test_fast_pair()) return 1;
     if (test_reason_strings_unique()) return 1;
     if (test_valid_block_reports_ok()) return 1;
     if (test_data_start_offset_resolution()) return 1;

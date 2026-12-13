@@ -589,77 +589,96 @@ static void snappy_decompress_fast_avx2(
     uint8_t* op_fast_limit) {
 
     const uint8_t* ip = *ip_io;
-    uint8_t* op = *op_io;
-    uint8_t tag = *ip++;
+    ptrdiff_t produced = *op_io - dst;
+    const ptrdiff_t limit = op_fast_limit - dst;
+    size_t tag = *ip++;
 
-    for (;;) {
-        uint32_t data;
-        memcpy(&data, ip, 4);
-        uint32_t type = tag & 3u;
-        int is_lit = (type == 0);
-        size_t ip_adv = is_lit ? ((size_t)(tag >> 2) + 1) : (size_t)type;
+    /* The caller reserves two copies' worth of space. Keep ip just past
+     * the tag and commit each token separately so the safe loop can retry
+     * either one, including a bad offset on the second token. */
+    do {
+        for (int i = 0; i < 2; ++i) {
+            uint32_t entry = kFastTagTable[tag];
+            if (SNAPPY_PREDICT_FALSE(entry == 0)) goto done;
 
-        uint32_t entry = kFastTagTable[tag];
-        if (SNAPPY_PREDICT_FALSE(entry == 0)) {
-            ip--;
-            break;
-        }
+            /* As in Snappy's AdvanceToNextTagX86Optimized, issue both
+             * loads before selecting the next tag. Volatile keeps Clang
+             * from merging them into a single load after the selection. */
+            size_t type = tag & 3u;
+            size_t literal_len = (tag >> 2) + 1;
+            const volatile uint8_t* lookahead = ip;
+            size_t copy_tag = lookahead[type];
+#if defined(__clang__) && !defined(_MSC_VER)
+            /* Keep the load's zero extension through the selection. Otherwise
+             * Clang inserts another movzbl on the next iteration's tag. */
+            __asm__("" : : "r"(copy_tag));
+#endif
+            size_t literal_tag = lookahead[literal_len];
+            size_t next_tag = type ? copy_tag : literal_tag;
+            const uint8_t* next_ip = ip + 1 + (type ? type : literal_len);
 
-        const uint8_t* lit_src = ip;
-        ip += ip_adv;
-        uint8_t next_tag = *ip++;
+            uint32_t trailer = _bzhi_u32(load32(ip), (unsigned)type * 8u);
+            uint32_t copy_offset = (entry & 0xFF00u) | trailer;
+            /* Only early literals can legitimately underflow here (their
+             * dummy offset is 256). Check zero in the small-offset path. */
+            ptrdiff_t pos = produced - (ptrdiff_t)copy_offset;
+            if (SNAPPY_PREDICT_FALSE(pos < 0) && type != SNAPPY_LITERAL) goto done;
 
-        size_t len = entry & 0xFFu;
-        uint32_t trailer = _bzhi_u32(data, type * 8u);
-        size_t copy_offset = (size_t)(entry & 0xFF00u) + (size_t)trailer;
-        size_t avail = is_lit ? ~(size_t)0 : (size_t)(op - dst);
-
-        if (SNAPPY_PREDICT_FALSE(copy_offset - 1 >= avail)) {
-            ip = lit_src - 1;
-            break;
-        }
-
-        const uint8_t* copy_src = is_lit ? lit_src : (op - copy_offset);
-        if (SNAPPY_PREDICT_TRUE(copy_offset >= 32)) {
-            /* Sequential 32-byte copies: valid for all literals (offset 256)
-             * and copies with offset >= 32, zero length branches. */
-            __m256i v0 = _mm256_loadu_si256((const __m256i*)(copy_src + 0));
-            _mm256_storeu_si256((__m256i*)(op + 0), v0);
-            __m256i v1 = _mm256_loadu_si256((const __m256i*)(copy_src + 32));
-            _mm256_storeu_si256((__m256i*)(op + 32), v1);
-        } else if (copy_offset >= 16) {
-            _mm_storeu_si128((__m128i*)(op + 0),  _mm_loadu_si128((const __m128i*)(copy_src + 0)));
-            _mm_storeu_si128((__m128i*)(op + 16), _mm_loadu_si128((const __m128i*)(copy_src + 16)));
-            _mm_storeu_si128((__m128i*)(op + 32), _mm_loadu_si128((const __m128i*)(copy_src + 32)));
-            _mm_storeu_si128((__m128i*)(op + 48), _mm_loadu_si128((const __m128i*)(copy_src + 48)));
-        } else {
-            __m128i mask = _mm_loadu_si128((const __m128i*)snappy_masks_offset0[copy_offset]);
-            __m128i raw  = _mm_loadu_si128((const __m128i*)copy_src);
-            __m128i pat  = _mm_shuffle_epi8(raw, mask);
-            _mm_storeu_si128((__m128i*)(op + 0), pat);
-            if (len > 16) {
-                __m128i shuf = _mm_loadu_si128((const __m128i*)snappy_masks_offset16[copy_offset]);
-                pat = _mm_shuffle_epi8(pat, shuf);
-                _mm_storeu_si128((__m128i*)(op + 16), pat);
-                if (len > 32) {
+            uint32_t len = entry & 0xFFu;
+            uint8_t* op = dst + produced;
+            const uint8_t* copy_src = type ? dst + pos : ip;
+            if (SNAPPY_PREDICT_TRUE(copy_offset >= len)) {
+                /* All required bytes are available, even for short offsets.
+                 * Load both halves first since the extra bytes may overlap. */
+                __m256i lo = _mm256_loadu_si256((const __m256i*)copy_src);
+                __m256i hi = _mm256_loadu_si256((const __m256i*)(copy_src + 32));
+                _mm256_storeu_si256((__m256i*)op, lo);
+                _mm256_storeu_si256((__m256i*)(op + 32), hi);
+            } else if (copy_offset <= 2) {
+                if (copy_offset == 0) goto done;
+                /* Expand one- and two-byte runs with a single broadcast. */
+                __m256i pat;
+                if (copy_offset == 1) {
+                    pat = _mm256_set1_epi8((char)*copy_src);
+                } else {
+                    int16_t word;
+                    memcpy(&word, copy_src, sizeof(word));
+                    pat = _mm256_set1_epi16(word);
+                }
+                _mm256_storeu_si256((__m256i*)op, pat);
+                if (len > 32) _mm256_storeu_si256((__m256i*)(op + 32), pat);
+            } else if (copy_offset >= 16) {
+                copy128(copy_src, op);
+                copy128(copy_src + 16, op + 16);
+                copy128(copy_src + 32, op + 32);
+                copy128(copy_src + 48, op + 48);
+            } else {
+                __m128i mask = _mm_loadu_si128((const __m128i*)snappy_masks_offset0[copy_offset]);
+                __m128i raw  = _mm_loadu_si128((const __m128i*)copy_src);
+                __m128i pat  = _mm_shuffle_epi8(raw, mask);
+                _mm_storeu_si128((__m128i*)(op + 0), pat);
+                if (len > 16) {
+                    __m128i shuf = _mm_loadu_si128((const __m128i*)snappy_masks_offset16[copy_offset]);
                     pat = _mm_shuffle_epi8(pat, shuf);
-                    _mm_storeu_si128((__m128i*)(op + 32), pat);
-                    pat = _mm_shuffle_epi8(pat, shuf);
-                    _mm_storeu_si128((__m128i*)(op + 48), pat);
+                    _mm_storeu_si128((__m128i*)(op + 16), pat);
+                    if (len > 32) {
+                        pat = _mm_shuffle_epi8(pat, shuf);
+                        _mm_storeu_si128((__m128i*)(op + 32), pat);
+                        pat = _mm_shuffle_epi8(pat, shuf);
+                        _mm_storeu_si128((__m128i*)(op + 48), pat);
+                    }
                 }
             }
-        }
 
-        op += len;
-        tag = next_tag;
-        if (SNAPPY_PREDICT_FALSE(ip >= ip_fast_limit || op >= op_fast_limit)) {
-            ip--;
-            break;
+            produced += len;
+            ip = next_ip;
+            tag = next_tag;
         }
-    }
+    } while (ip < ip_fast_limit && produced < limit);
 
-    *ip_io = ip;
-    *op_io = op;
+done:
+    *ip_io = ip - 1;
+    *op_io = dst + produced;
 }
 
 #endif /* SNAPPY_HAVE_RUNTIME_AVX2 && CARQUET_LITTLE_ENDIAN */
@@ -718,19 +737,27 @@ carquet_status_t carquet_snappy_decompress_diag(
     uint8_t* const op_limit_min_slop = (uncompressed_len >= SNAPPY_SLOP_BYTES)
         ? (op_end - SNAPPY_SLOP_BYTES + 1) : dst;
 #if CARQUET_LITTLE_ENDIAN
-    /* Fast loop requires >= 68 input bytes (tag + 64B copy + lookahead) and
-     * >= 64 output bytes so every 64B copy and next-tag load stays in-bounds. */
+    /* Each fast token can write 64 bytes, advance the input by up to
+     * 61 bytes and look ahead through ip[64] after its tag. The AVX2
+     * loop checks both limits once per pair of tokens. */
+    size_t slop = SNAPPY_SLOP_BYTES;
+#if SNAPPY_HAVE_RUNTIME_AVX2
+    const int use_avx2 = uncompressed_len > 2 * SNAPPY_SLOP_BYTES &&
+                         (size_t)(ip_end - ip) > 2 * SNAPPY_SLOP_BYTES + 4 &&
+                         snappy_use_avx2();
+    if (use_avx2) slop *= 2;
+#endif
     const uint8_t* const ip_fast_limit =
-        ((size_t)(ip_end - ip) > 68) ? (ip_end - 68) : ip;
+        ((size_t)(ip_end - ip) > slop + 4) ? (ip_end - slop - 4) : ip;
     uint8_t* const op_fast_limit =
-        (uncompressed_len > 64) ? (op_end - 64) : dst;
+        (uncompressed_len > slop) ? (op_end - slop) : dst;
 #endif
 
     while (ip < ip_end && op < op_end) {
 #if CARQUET_LITTLE_ENDIAN
         if (SNAPPY_PREDICT_TRUE(ip < ip_fast_limit && op < op_fast_limit)) {
 #if SNAPPY_HAVE_RUNTIME_AVX2
-            if (SNAPPY_PREDICT_TRUE(snappy_use_avx2())) {
+            if (SNAPPY_PREDICT_TRUE(use_avx2)) {
                 snappy_decompress_fast_avx2(&ip, ip_fast_limit, dst, &op, op_fast_limit);
             } else
 #endif
@@ -774,6 +801,19 @@ carquet_status_t carquet_snappy_decompress_diag(
                     copy128(copy_src + 16, op + 16);
                     copy128(copy_src + 32, op + 32);
                     copy128(copy_src + 48, op + 48);
+#if SNAPPY_HAVE_NEON
+                } else if (copy_offset == 2) {
+                    /* Two-byte runs are common in encoded integer pages. */
+                    uint16_t word;
+                    memcpy(&word, copy_src, sizeof(word));
+                    uint8x16_t pat = vreinterpretq_u8_u16(vdupq_n_u16(word));
+                    vst1q_u8(op, pat);
+                    vst1q_u8(op + 16, pat);
+                    if (len > 32) {
+                        vst1q_u8(op + 32, pat);
+                        vst1q_u8(op + 48, pat);
+                    }
+#endif
                 } else {
 #if SNAPPY_HAVE_NEON
                     uint8x16_t pat = neon_load_pattern(copy_src, (int)copy_offset);
