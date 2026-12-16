@@ -2572,10 +2572,16 @@ static void bulk_read_task_body(bulk_read_arg_t* t) {
                     break;
                 }
 
+                /* The pages set aside still count against the reader's
+                 * retained-bytes cap. */
                 kept = retained_pages_concat(kept, t->col_reader->retained_pages);
+                size_t kept_bytes = t->col_reader->retained_total;
                 t->col_reader->retained_pages = NULL;
-                if (carquet_column_reader_seek_to_data_page(
-                        t->col_reader, loc.offset, 0, &err) != CARQUET_OK) {
+                t->col_reader->retained_total = 0;
+                carquet_status_t seek_status = carquet_column_reader_seek_to_data_page(
+                    t->col_reader, loc.offset, 0, &err);
+                t->col_reader->retained_total += kept_bytes;
+                if (seek_status != CARQUET_OK) {
                     break;
                 }
 

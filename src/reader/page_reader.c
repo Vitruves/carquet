@@ -607,6 +607,16 @@ static void take_spare_page(carquet_column_reader_t* reader, uint8_t** buffer, s
     carquet_mem_free(s);
 }
 
+/* Cap on retained page bytes between flushes. */
+#define CARQUET_MAX_RETAINED_BYTES (1024ULL * 1024 * 1024)
+
+/* True when `size` more bytes fit under the cap. A reused or pooled buffer
+ * counts for its capacity, so the total can already be past the cap. */
+static bool retained_budget_allows(const carquet_column_reader_t* reader, size_t size) {
+    return reader->retained_total <= CARQUET_MAX_RETAINED_BYTES &&
+           size <= CARQUET_MAX_RETAINED_BYTES - reader->retained_total;
+}
+
 void carquet_column_clear_retained_pages(carquet_column_reader_t* reader) {
     carquet_retained_page_t* p = reader->retained_pages;
     while (p) {
@@ -615,6 +625,7 @@ void carquet_column_clear_retained_pages(carquet_column_reader_t* reader) {
         p = next;
     }
     reader->retained_pages = NULL;
+    reader->retained_total = 0;
 }
 
 void carquet_column_free_spare_pages(carquet_column_reader_t* reader) {
@@ -636,8 +647,10 @@ void carquet_column_release_pages(carquet_column_reader_t* reader) {
     if (reader->page_loaded) {
         p = head->next;
         head->next = NULL;
+        reader->retained_total = head->size;
     } else {
         reader->retained_pages = NULL;
+        reader->retained_total = 0;
     }
     while (p) {
         carquet_retained_page_t* next = p->next;
@@ -650,6 +663,7 @@ bool carquet_column_adopt_page(
     carquet_column_reader_t* reader,
     uint8_t* buffer,
     size_t capacity) {
+    if (!retained_budget_allows(reader, capacity)) return false;
     carquet_retained_page_t* node =
         (carquet_retained_page_t*)carquet_mem_malloc(sizeof(carquet_retained_page_t));
     if (!node) return false;
@@ -657,13 +671,15 @@ bool carquet_column_adopt_page(
     node->size = capacity;
     node->owned = buffer;
     reader->retained_pages = node;
+    reader->retained_total += capacity;
     return true;
 }
 
 /* A node of the retained list owning a buffer of at least `size` bytes, a
  * spare when there is one: a page inflated into it is kept without a copy, and
- * once released it is a spare again. NULL on out-of-memory. */
+ * once released it is a spare again. NULL on out-of-memory or past the cap. */
 static uint8_t* retain_page_buffer(carquet_column_reader_t* reader, size_t size) {
+    if (!retained_budget_allows(reader, size)) return NULL;
     carquet_retained_page_t* node = reader->spare_pages;
     if (node) {
         reader->spare_pages = node->next;
@@ -684,6 +700,7 @@ static uint8_t* retain_page_buffer(carquet_column_reader_t* reader, size_t size)
     }
     node->next = reader->retained_pages;
     reader->retained_pages = node;
+    reader->retained_total += node->size;
     return node->owned;
 }
 
@@ -692,6 +709,7 @@ uint8_t* carquet_column_retain_page(
     const uint8_t* src,
     size_t size) {
     if (size > SIZE_MAX - sizeof(carquet_retained_page_t)) return NULL;
+    if (!retained_budget_allows(reader, size)) return NULL;
     carquet_retained_page_t* node =
         (carquet_retained_page_t*)carquet_mem_malloc(sizeof(carquet_retained_page_t) + size);
     if (!node) return NULL;
@@ -702,6 +720,7 @@ uint8_t* carquet_column_retain_page(
         memcpy(node->data, src, size);
     }
     reader->retained_pages = node;
+    reader->retained_total += size;
     return node->data;
 }
 
@@ -713,6 +732,7 @@ static void drop_retained_page(carquet_column_reader_t* reader, const uint8_t* d
     carquet_retained_page_t* head = reader->retained_pages;
     if (head && data && head->owned == data) {
         reader->retained_pages = head->next;
+        reader->retained_total -= head->size;
         spare_or_free_page(reader, head);
     }
 }
