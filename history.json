@@ -331,12 +331,16 @@
   "2026-12-28": {
    "count": 519,
    "uniques": 60
+  },
+  "2026-12-29": {
+   "count": 794,
+   "uniques": 150
   }
  },
  "since": "2026-10-07",
- "total_clones": 53030,
- "total_unique_cloners_daily_sum": 4642,
- "updated": "2026-12-29T10:58:58Z",
+ "total_clones": 53824,
+ "total_unique_cloners_daily_sum": 4792,
+ "updated": "2026-12-30T10:45:57Z",
  "views": {
   "2026-10-07": {
    "count": 41,
@@ -669,6 +673,10 @@
   "2026-12-28": {
    "count": 7,
    "uniques": 5
+  },
+  "2026-12-29": {
+   "count": 7,
+   "uniques": 6
   }
  }
 }
